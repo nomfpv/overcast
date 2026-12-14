@@ -1,0 +1,11 @@
+# build output
+build/
+*.pdb
+
+# BBC Sound Effects archive recordings: their licence forbids publishing or redistributing them.
+# sounds/README.txt lists every file and where to get it.
+sounds/*
+!sounds/README.txt
+
+# other people's projects, cloned for study only
+reference/

@@ -1,0 +1,172 @@
+#include "capture.h"
+#include "gpu.h"
+#include <wincodec.h>
+
+extern float g_captureSdrScale; // set by the overlay before Update for 8-bit sources
+
+bool DesktopCapture::Init(HMONITOR mon, int width, int height) {
+    mon_ = mon; w_ = width; h_ = height;
+    UINT mips = 1;
+    for (int s = std::max(width, height); s > 1; s >>= 1) mips++;
+    if (!MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, width, height,
+                     D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, tex, &srv, nullptr, nullptr,
+                     mips, D3D11_RESOURCE_MISC_GENERATE_MIPS))
+        return false;
+    D3D11_RENDER_TARGET_VIEW_DESC r{};
+    r.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; r.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D; r.Texture2D.MipSlice = 0;
+    g_gpu.device->CreateRenderTargetView(tex.Get(), &r, &rtv_);
+    float black[4] = {0, 0, 0, 1};
+    g_gpu.ctx->ClearRenderTargetView(rtv_.Get(), black);
+    Open();
+    return true;
+}
+
+bool DesktopCapture::Open() {
+    dup_.Reset();
+    available = false;
+    ComPtr<IDXGIOutput> out;
+    for (UINT i = 0; SUCCEEDED(g_gpu.adapter->EnumOutputs(i, &out)); i++, out.Reset()) {
+        DXGI_OUTPUT_DESC d;
+        out->GetDesc(&d);
+        if (d.Monitor != mon_) continue;
+        ComPtr<IDXGIOutput5> o5;
+        if (SUCCEEDED(out.As(&o5))) {
+            DXGI_FORMAT fmts[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM};
+            HRESULT hr = o5->DuplicateOutput1(g_gpu.device.Get(), 0, 2, fmts, &dup_);
+            if (FAILED(hr)) LOG("DuplicateOutput1 failed 0x%08X", (unsigned)hr);
+        }
+        if (!dup_) {
+            ComPtr<IDXGIOutput1> o1;
+            if (SUCCEEDED(out.As(&o1))) o1->DuplicateOutput(g_gpu.device.Get(), &dup_);
+        }
+        break;
+    }
+    if (!dup_) {
+        LOG("desktop capture unavailable for this monitor (other GPU?)");
+        retryAt_ = NowSeconds() + 3;
+        return false;
+    }
+    DXGI_OUTDUPL_DESC dd;
+    dup_->GetDesc(&dd);
+    hdrSource = dd.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    available = true;
+    LOG("desktop capture on, source format %d", (int)dd.ModeDesc.Format);
+    return true;
+}
+
+bool DesktopCapture::LoadImageFile(const std::wstring& path, float paperWhite) {
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> conv;
+    HR_CHECK(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+    HR_CHECK(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec));
+    HR_CHECK(dec->GetFrame(0, &frame));
+    HR_CHECK(wic->CreateFormatConverter(&conv));
+    HR_CHECK(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom));
+    UINT iw, ih;
+    conv->GetSize(&iw, &ih);
+    std::vector<BYTE> px((size_t)iw * ih * 4);
+    HR_CHECK(conv->CopyPixels(nullptr, iw * 4, (UINT)px.size(), px.data()));
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = iw; d.Height = ih; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{px.data(), iw * 4};
+    ComPtr<ID3D11Texture2D> img;
+    ComPtr<ID3D11ShaderResourceView> imgSrv;
+    HR_CHECK(g_gpu.device->CreateTexture2D(&d, &sd, &img));
+    HR_CHECK(g_gpu.device->CreateShaderResourceView(img.Get(), nullptr, &imgSrv));
+    ComPtr<ID3D11Buffer> cb;
+    MakeConstant(16, cb);
+    float c[4] = {paperWhite, 0, 0, 0};
+    Upload(cb.Get(), c, sizeof c);
+    auto* ctx = g_gpu.ctx.Get();
+    D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
+    ctx->RSSetViewports(1, &vp);
+    ctx->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+    ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->IASetInputLayout(nullptr);
+    ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+    ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", "PS_SrgbToLinear"), nullptr, 0);
+    ctx->PSSetShaderResources(0, 1, imgSrv.GetAddressOf());
+    ctx->PSSetSamplers(0, 1, g_gpu.linearClamp.GetAddressOf());
+    ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+    ctx->Draw(3, 0);
+    ID3D11ShaderResourceView* nul = nullptr;
+    ctx->PSSetShaderResources(0, 1, &nul);
+    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+    ctx->GenerateMips(srv.Get());
+    dup_.Reset();
+    fixedImage = true;
+    available = true;
+    return true;
+}
+
+bool DesktopCapture::Update() {
+    if (fixedImage) return false;
+    if (!dup_) {
+        if (NowSeconds() > retryAt_) Open();
+        if (!dup_) return false;
+    }
+    DXGI_OUTDUPL_FRAME_INFO info;
+    ComPtr<IDXGIResource> res;
+    HRESULT hr = dup_->AcquireNextFrame(0, &info, &res);
+    if (hr == DXGI_ERROR_WAIT_TIMEOUT) return false;
+    if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL || FAILED(hr)) {
+        dup_.Reset();
+        available = false;
+        retryAt_ = NowSeconds() + 0.5;
+        return false;
+    }
+    bool changed = false;
+    if (info.LastPresentTime.QuadPart != 0) {
+        ComPtr<ID3D11Texture2D> frame;
+        res.As(&frame);
+        D3D11_TEXTURE2D_DESC fd;
+        frame->GetDesc(&fd);
+        auto* ctx = g_gpu.ctx.Get();
+        if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (int)fd.Width == w_ && (int)fd.Height == h_) {
+            ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
+        } else {
+            // 8-bit source: convert sRGB to linear scRGB in a full-screen pass
+            D3D11_TEXTURE2D_DESC cd = fd;
+            cd.BindFlags = D3D11_BIND_SHADER_RESOURCE; cd.MiscFlags = 0; cd.CPUAccessFlags = 0; cd.Usage = D3D11_USAGE_DEFAULT;
+            cd.MipLevels = 1; cd.ArraySize = 1;
+            static ComPtr<ID3D11Texture2D> staging; static D3D11_TEXTURE2D_DESC sd{};
+            static ComPtr<ID3D11ShaderResourceView> stagingSrv;
+            if (!staging || sd.Width != cd.Width || sd.Height != cd.Height || sd.Format != cd.Format) {
+                staging.Reset(); stagingSrv.Reset();
+                g_gpu.device->CreateTexture2D(&cd, nullptr, &staging);
+                g_gpu.device->CreateShaderResourceView(staging.Get(), nullptr, &stagingSrv);
+                sd = cd;
+            }
+            ctx->CopyResource(staging.Get(), frame.Get());
+            static ComPtr<ID3D11Buffer> cb;
+            if (!cb) MakeConstant(16, cb);
+            float c[4] = {g_captureSdrScale, 0, 0, 0};
+            Upload(cb.Get(), c, sizeof c);
+            D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
+            ctx->RSSetViewports(1, &vp);
+            ctx->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+            ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->IASetInputLayout(nullptr);
+            ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+            ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", "PS_SrgbToLinear"), nullptr, 0);
+            ctx->PSSetShaderResources(0, 1, stagingSrv.GetAddressOf());
+            ctx->PSSetSamplers(0, 1, g_gpu.pointClamp.GetAddressOf());
+            ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView* nul = nullptr;
+            ctx->PSSetShaderResources(0, 1, &nul);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        ctx->GenerateMips(srv.Get());
+        changed = true;
+    }
+    dup_->ReleaseFrame();
+    return changed;
+}
+
+void DesktopCapture::Release() { dup_.Reset(); tex.Reset(); srv.Reset(); rtv_.Reset(); available = false; }
