@@ -287,6 +287,20 @@ void Weather::BuildBolt() {
     if (sw > 0) { boltLight_[0] = (float)(sx / sw); boltLight_[1] = (float)(sy / sw); }
 }
 
+static double g_wfStart = 0;
+// GPU time per pass: timestamps at the pass borders, read back four frames late (the queries are cheap)
+void Weather::ProfBegin() {
+    auto* ctx = g_gpu.ctx.Get();
+    tk_ = tFrame_ % 4;
+    if (!tDisjoint_[0]) {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, qt{D3D11_QUERY_TIMESTAMP, 0};
+        for (int i = 0; i < 4; i++) { g_gpu.device->CreateQuery(&qd, &tDisjoint_[i]); for (auto& q : tStamp_[i]) g_gpu.device->CreateQuery(&qt, &q); }
+    }
+    ctx->Begin(tDisjoint_[tk_].Get());
+    ctx->End(tStamp_[tk_][0].Get());
+}
+void Weather::ProfMark(int pass) { g_gpu.ctx->End(tStamp_[tk_][pass + 1].Get()); }
+
 void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowTracker& tracker,
                     float paperWhite, double dt, POINT cursor, ID3D11ShaderResourceView* lyrics, float glow, bool behindGlass,
                     ID3D11ShaderResourceView* letters) {
@@ -295,18 +309,6 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     const Settings& s = g_sky.eff;
     frame_++;
     float fdt = (float)std::min(dt, 0.05);
-
-    // GPU time of this whole function, measured in snapshot runs only (read back a few frames late)
-    const bool timing = true;   // cheap: two timestamps per frame, read back a few frames late
-    int tk = tFrame_ % 4;
-    if (timing) {
-        if (!tDisjoint_[0]) {
-            D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}, qt{D3D11_QUERY_TIMESTAMP, 0};
-            for (int i = 0; i < 4; i++) { g_gpu.device->CreateQuery(&qd, &tDisjoint_[i]); g_gpu.device->CreateQuery(&qt, &tBegin_[i]); g_gpu.device->CreateQuery(&qt, &tEnd_[i]); }
-        }
-        ctx->Begin(tDisjoint_[tk].Get());
-        ctx->End(tBegin_[tk].Get());
-    }
 
     const float rainNow = Clamp01(s.rain * g_sky.musicRain);
     GlassParams gp;
@@ -322,11 +324,16 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         gp.wind = s.wind;
         while (simTime_ + 1.0 / 60 <= g_sky.time) { glass_.Step(1.0f / 60, gp); simTime_ += 1.0 / 60; }
     } else if (stepJob_.valid()) {
+        double w0 = NowSeconds();
         stepJob_.get();               // the step started at the end of the last frame ran beside the GPU work
+        double waited = (NowSeconds() - w0) * 1000;
+        if (waited > 3) LOG("weather %d: waited %.1f ms for the glass step (%zu drops)", index, waited, glass_.Count());
     } else {
         glass_.Step(fdt, gp);
     }
     if (g_sky.shakeSerial != shakeSeen_) { shakeSeen_ = g_sky.shakeSerial; glass_.Shake(g_sky.shake); }
+    if (lastWater_ > 0.01f && gp.amount < lastWater_ - 0.001f) glass_.Thin(gp.amount / lastWater_);
+    lastWater_ = gp.amount;
 
     // window ledges on this monitor, plus the ground (top of the taskbar)
     std::vector<GpuSpan> spans;
@@ -526,6 +533,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         }
     }
 
+    ProfMark(2);
     // high drop quality keeps the water field in 32-bit floats: smooth normals on big drops, no banding
     if (s.dropQuality != fieldQuality_) {
         fieldQuality_ = s.dropQuality;
@@ -573,6 +581,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         fogCur_ = nxt;
     }
 
+    ProfMark(3);
     // --- lyrics: flatten them (with their snow and water) onto the desktop copy, so the glass refracts them,
     // and build their bloom
     ID3D11ShaderResourceView* scene = cap && cap->srv ? cap->srv.Get() : blackSrv_.Get();
@@ -634,6 +643,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->PSSetSamplers(0, 4, samps);
     }
 
+    ProfMark(4);
     // --- light shafts of the words through haze, mist and condensation (only when there is something to light)
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
@@ -670,6 +680,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         }
     }
 
+    ProfMark(5);
     // --- composite: glass, fog, overcast light, lightning illumination
     ctx->OMSetRenderTargets(1, &target, nullptr);
     ctx->RSSetViewports(1, &vp);
@@ -687,6 +698,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->PSSetShaderResources(0, 7, nullSrv);
     }
 
+    ProfMark(6);
     // --- particles and lightning, blended over the composite
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     ID3D11ShaderResourceView* desk = scene;
@@ -708,6 +720,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->DrawInstanced(4, (UINT)spans.size(), 0, 0);
         ctx->PSSetShaderResources(0, 2, nullSrv);
     }
+    ProfMark(7);
     if (c.rainActive > 0) {
         ID3D11ShaderResourceView* v[] = {rainSrv_.Get()};
         ctx->VSSetShaderResources(0, 1, v);
@@ -716,6 +729,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->PSSetShader(g_gpu.PS("rain.hlsl", "PS_Rain"), nullptr, 0);
         ctx->DrawInstanced(4, kMaxRain, 0, 0);
     }
+    ProfMark(8);
     {
         ID3D11ShaderResourceView* v[] = {snowSrv_.Get()};
         ctx->VSSetShaderResources(0, 1, v);
@@ -744,22 +758,34 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         });
     }
 
-    if (timing) {
-        ctx->End(tEnd_[tk].Get());
-        ctx->End(tDisjoint_[tk].Get());
-        tFrame_++;
-        if (tFrame_ >= 4) {
-            int r = tFrame_ % 4;
-            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
-            UINT64 a = 0, b = 0;
-            if (ctx->GetData(tDisjoint_[r].Get(), &dj, sizeof dj, 0) == S_OK && !dj.Disjoint &&
-                ctx->GetData(tBegin_[r].Get(), &a, sizeof a, 0) == S_OK && ctx->GetData(tEnd_[r].Get(), &b, sizeof b, 0) == S_OK &&
-                b > a && double(b - a) < double(dj.Frequency) * 0.1) {
-                tSum_ += double(b - a) / double(dj.Frequency) * 1000.0;
-                if (++tCount_ == 1200) {
-                    LOG("gpu weather %d: %.3f ms per frame (avg of %d, lyrics %s, lyric weather %.2f)", index, tSum_ / tCount_, tCount_, lyrics ? "on" : "off", lw);
-                    tSum_ = 0; tCount_ = 0;
-                }
+    profLyrics_ = lyrics != nullptr; profLw_ = lw;
+    ProfMark(9);
+}
+
+void Weather::ProfEnd() {
+    auto* ctx = g_gpu.ctx.Get();
+    ProfMark(10);
+    ctx->End(tDisjoint_[tk_].Get());
+    extern bool g_snapshotMode;
+    if (g_snapshotMode) ctx->Flush();   // offscreen runs never present, so nothing would send the queries out
+    tFrame_++;
+    if (tFrame_ >= 4) {
+        int r = tFrame_ % 4;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+        UINT64 st[kProf + 1];
+        bool ok = ctx->GetData(tDisjoint_[r].Get(), &dj, sizeof dj, 0) == S_OK && !dj.Disjoint;
+        for (int i = 0; ok && i <= kProf; i++) ok = ctx->GetData(tStamp_[r][i].Get(), &st[i], sizeof(UINT64), 0) == S_OK;
+        for (int i = 0; ok && i < kProf; i++) ok = st[i + 1] >= st[i];
+        if (ok && double(st[kProf] - st[0]) < double(dj.Frequency) * 0.1) {
+            for (int i = 0; i < kProf; i++) tPass_[i] += double(st[i + 1] - st[i]) / double(dj.Frequency) * 1000.0;
+            tSum_ += double(st[kProf] - st[2]) / double(dj.Frequency) * 1000.0;   // the weather alone: without capture and lyric layer
+            if (++tCount_ == 1200) {
+                LOG("gpu weather %d: %.3f ms per frame (avg of %d, lyrics %s, lyric weather %.2f)", index, tSum_ / tCount_, tCount_, profLyrics_ ? "on" : "off", profLw_);
+                static const char* nm[kProf] = {"capture", "lyrics", "sim", "field+fog", "lyric scene", "shafts+bolt", "composite", "piles", "rain", "snow+debris", "ring copy"};
+                char line[300]; int n = snprintf(line, sizeof line, "gpu passes %d:", index);
+                for (int i = 0; i < kProf; i++) { n += snprintf(line + n, sizeof line - n, " %s %.3f", nm[i], tPass_[i] / tCount_); tPass_[i] = 0; }
+                LOG("%s", line);
+                tSum_ = 0; tCount_ = 0;
             }
         }
     }

@@ -87,6 +87,7 @@ struct Settings {
     bool keepFocusClear = false;
     bool cursorInteracts = true;
     bool pauseFullscreen = true;
+    bool showInCapture = true;   // visible to screen sharing, recording and screenshots (Discord, OBS)
     int fpsCap = 0;              // 0 = monitor refresh rate
     // audio
     bool sound = true;
@@ -105,6 +106,8 @@ struct Settings {
     float mwDrops = 0.25f, mwFog = 0.3f, mwSill = 0.35f, mwLight = 0.35f;
     void MusicPreset(int level);     // 0 subtle, 1 musical, 2 full show
     float mwLook = 0.5f;             // the weather's light takes the playing song's colours (palette, warmth, darkness)
+    int uiPage = 0;                  // settings window: last open page, and which pages show their Advanced controls (bit per page)
+    int uiAdv = 0;
     int dropQuality = 1;             // 0 standard, 1 high (32-bit water field, supersampled drop edges, sharper image inside)
 
     void Load();

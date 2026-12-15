@@ -30,7 +30,7 @@ std::vector<Field> Fields(Settings& s) {
         W("haze", &s.haze, 0.35f), W("shading", &s.shading, 3), W("reflect", &s.reflect, 0.8f),
         F("clarity", &s.clarity), I("preset", &s.preset),
         B("windowsAreRoofs", &s.windowsAreRoofs), B("keepFocusClear", &s.keepFocusClear),
-        B("cursorInteracts", &s.cursorInteracts), B("pauseFullscreen", &s.pauseFullscreen),
+        B("cursorInteracts", &s.cursorInteracts), B("pauseFullscreen", &s.pauseFullscreen), B("showInCapture", &s.showInCapture),
         I("fpsCap", &s.fpsCap),
         B("sound", &s.sound), F("volume", &s.volume), F("rainVolume", &s.rainVolume),
         F("windVolume", &s.windVolume), F("thunderVolume", &s.thunderVolume),
@@ -44,7 +44,7 @@ std::vector<Field> Fields(Settings& s) {
         B("ly.sfx", &s.ly.sfx), F("ly.sfxVolume", &s.ly.sfxVolume), I("ly.sfxLook", &s.ly.sfxLook),
         F("lyricWeather", &s.lyricWeather), F("lyricScrim", &s.lyricScrim), F("music.master", &s.musicWeather),
         F("music.rain", &s.mwRain), F("music.wind", &s.mwWind), F("music.lightning", &s.mwLightning), F("music.snow", &s.mwSnow),
-        F("music.drops", &s.mwDrops), F("music.fog", &s.mwFog), F("music.sill", &s.mwSill), F("music.light", &s.mwLight), I("dropQuality", &s.dropQuality), F("music.look", &s.mwLook),
+        F("music.drops", &s.mwDrops), F("music.fog", &s.mwFog), F("music.sill", &s.mwSill), F("music.light", &s.mwLight), I("dropQuality", &s.dropQuality), I("ui.page", &s.uiPage), I("ui.adv", &s.uiAdv), F("music.look", &s.mwLook),
     };
 }
 
@@ -161,11 +161,11 @@ void Settings::ApplyPreset(int i) {
     *this = Settings{};
     // keep behaviour, audio, lyrics and the viewability choice
     windowsAreRoofs = keep.windowsAreRoofs; keepFocusClear = keep.keepFocusClear;
-    cursorInteracts = keep.cursorInteracts; pauseFullscreen = keep.pauseFullscreen; fpsCap = keep.fpsCap;
+    cursorInteracts = keep.cursorInteracts; pauseFullscreen = keep.pauseFullscreen; showInCapture = keep.showInCapture; fpsCap = keep.fpsCap;
     ly = keep.ly; lyricsBehindGlass = keep.lyricsBehindGlass; clarity = keep.clarity;
     lyricWeather = keep.lyricWeather; lyricScrim = keep.lyricScrim; musicWeather = keep.musicWeather;
     mwRain = keep.mwRain; mwWind = keep.mwWind; mwLightning = keep.mwLightning; mwSnow = keep.mwSnow;
-    mwDrops = keep.mwDrops; mwFog = keep.mwFog; mwSill = keep.mwSill; mwLight = keep.mwLight; dropQuality = keep.dropQuality; mwLook = keep.mwLook;
+    mwDrops = keep.mwDrops; mwFog = keep.mwFog; mwSill = keep.mwSill; mwLight = keep.mwLight; dropQuality = keep.dropQuality; mwLook = keep.mwLook; uiPage = keep.uiPage; uiAdv = keep.uiAdv;
     sound = keep.sound; volume = keep.volume; rainVolume = keep.rainVolume; windVolume = keep.windVolume; thunderVolume = keep.thunderVolume;
     preset = i;
     switch (i) {

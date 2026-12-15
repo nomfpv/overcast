@@ -31,8 +31,10 @@ struct Lyrics {
     bool wordSynced = false;
     double duration = 0;
     bool estimated = false;     // only plain lyrics existed: line times are a guess spread over the song, not real sync
-    bool upgrade = false;       // replaces an earlier result for the same track (better match or word timing arrived)
+    bool upgrade = false;       // replaces an earlier result for the same track (better match, word timing arrived, or the
+                                // duration showed the first one was another version of the song)
     int revision = 0;           // 0 = first result for this track, 1 = the upgrade
+    double scale = 1;           // != 1: the original's lyrics with every time multiplied by this (slowed / sped up version)
     std::wstring matchTitle, matchArtist;   // what the source calls the song it matched
 };
 

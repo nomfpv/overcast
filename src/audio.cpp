@@ -26,6 +26,7 @@ struct Bed {
     float gain[2] = {0, 0};
     int cur = -1;
     float level = 0;        // target loudness 0..1 from the weather
+    float mix = 1;          // the rain / wind volume slider: applied at once, not smoothed
     float smooth = 0;
     double startedAt = 0, length = 0;
 
@@ -69,7 +70,7 @@ struct Bed {
             if (!live[i]) continue;
             float target = i == cur ? 1.0f : 0.0f;
             gain[i] = Approach(gain[i], target, 0.5f, (float)dt);
-            ma_sound_set_volume(&voices[i], gain[i] * smooth * master);
+            ma_sound_set_volume(&voices[i], gain[i] * smooth * mix * master);
             if (i != cur && gain[i] < 0.002f) { ma_sound_uninit(&voices[i]); live[i] = false; }
         }
     }
@@ -148,17 +149,17 @@ void Update(const Settings& user, const Settings& e, double dt, bool paused) {
     g_thunderGain = user.thunderVolume;
     float rain = e.rain, wind = std::min(1.0f, std::fabs(e.wind) * (1 + e.gusts * 0.5f)), snow = e.snow;
     auto ss = [](float a, float b, float x) { float t = Clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
-    auto set = [](const char* c, float v) { if (auto* b = BedFor(c)) b->level = Clamp01(v); };
+    auto set = [](const char* c, float v, float mix) { if (auto* b = BedFor(c)) { b->level = Clamp01(v); b->mix = mix; } };
     float rv = user.rainVolume, wv = user.windVolume;
-    set("rain_soft", rv * ss(0.0f, 0.25f, rain) * (1 - ss(0.45f, 0.85f, rain)) * 0.9f);
-    set("rain_roof", rv * ss(0.2f, 0.5f, rain) * (1 - ss(0.7f, 1.0f, rain)) * 0.55f);
-    set("rain_heavy", rv * ss(0.4f, 0.9f, rain));
-    set("rain_window", rv * Clamp01(e.glass * 1.1f) * ss(0.02f, 0.4f, rain + e.glass * 0.2f) * 0.75f);
-    set("storm", rv * ss(0.1f, 0.7f, e.storm) * ss(0.2f, 0.6f, rain) * 0.8f);
-    set("wind_soft", wv * ss(0.02f, 0.3f, wind + snow * 0.3f) * (1 - ss(0.55f, 0.9f, wind)) * 0.7f);
-    set("wind_strong", wv * ss(0.5f, 0.95f, wind) * (1 - snow * 0.6f));
-    set("blizzard", wv * snow * ss(0.35f, 0.85f, wind));
-    set("wind_indoor", wv * ss(0.6f, 1.0f, wind) * 0.35f);
+    set("rain_soft", ss(0.0f, 0.25f, rain) * (1 - ss(0.45f, 0.85f, rain)) * 0.9f, rv);
+    set("rain_roof", ss(0.2f, 0.5f, rain) * (1 - ss(0.7f, 1.0f, rain)) * 0.55f, rv);
+    set("rain_heavy", ss(0.4f, 0.9f, rain), rv);
+    set("rain_window", Clamp01(e.glass * 1.1f) * ss(0.02f, 0.4f, rain + e.glass * 0.2f) * 0.75f, rv);
+    set("storm", ss(0.1f, 0.7f, e.storm) * ss(0.2f, 0.6f, rain) * 0.8f, rv);
+    set("wind_soft", ss(0.02f, 0.3f, wind + snow * 0.3f) * (1 - ss(0.55f, 0.9f, wind)) * 0.7f, wv);
+    set("wind_strong", ss(0.5f, 0.95f, wind) * (1 - snow * 0.6f), wv);
+    set("blizzard", snow * ss(0.35f, 0.85f, wind), wv);
+    set("wind_indoor", ss(0.6f, 1.0f, wind) * 0.35f, wv);
     for (auto& b : g_beds) b.Update(g_master, dt);
 
     double now = NowSeconds();

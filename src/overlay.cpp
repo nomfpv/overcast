@@ -71,7 +71,15 @@ bool Overlay::Create(HMONITOR mon, int index, bool excludeFromCapture) {
     sd.BufferCount = 2;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    sd.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     HR_CHECK(g_gpu.factory->CreateSwapChainForComposition(g_gpu.device.Get(), &sd, nullptr, &swap_));
+    // Monitors run at different rates (here 240 and 280 Hz) while one loop draws them all. Presenting to the
+    // slower one faster than it shows frames made Present block for up to 10 ms. With a latency waitable object
+    // each monitor only takes a new frame when its last one is out, and simply sits out a tick otherwise.
+    {
+        ComPtr<IDXGISwapChain2> sc2;
+        if (SUCCEEDED(swap_.As(&sc2))) { sc2->SetMaximumFrameLatency(1); waitable_ = sc2->GetFrameLatencyWaitableObject(); }
+    }
     ComPtr<IDXGISwapChain3> sc3;
     if (SUCCEEDED(swap_.As(&sc3))) sc3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
     HR_CHECK(g_gpu.dcomp->CreateTargetForHwnd(hwnd, TRUE, &target_));
@@ -101,15 +109,35 @@ bool Overlay::Create(HMONITOR mon, int index, bool excludeFromCapture) {
 }
 
 void Overlay::Render(WindowTracker& tracker, double dt, POINT cursor, bool paused, const Settings& user) {
+    bool justShown = false;
     if (paused != !visible_) {
         visible_ = !paused;
         ShowWindow(hwnd, visible_ ? SW_SHOWNOACTIVATE : SW_HIDE);
+        justShown = visible_;
     }
     if (paused) return;
+    if (waitable_ && !snapRtv && WaitForSingleObjectEx(waitable_, 0, FALSE) == WAIT_TIMEOUT) { skippedDt_ += dt; return; }
+    dt += skippedDt_;
+    skippedDt_ = 0;
+    // screen sharing: let capture see the weather, and take it back out of our own desktop copy (capture.cpp)
+    extern bool g_snapshotMode;
+    bool wantShow = user.showInCapture && !g_snapshotMode;
+    if (wantShow != shownInCapture_) {
+        SetWindowDisplayAffinity(hwnd, wantShow ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE);
+        shownInCapture_ = wantShow;
+        capture.compensate = wantShow;
+        for (int& f : capture.ringFrame) f = -1;
+        justShown = true;
+        LOG("overlay %d: %s screen capture", index, wantShow ? "visible to" : "hidden from");
+    }
+    capture.justShown = justShown;   // a capture taken before our first present this time cannot contain us
+    capture.processNow = frameNo_ % 4 == 1 || frameNo_ % 4 == 2;   // the one or two frames after a kept frame
     g_captureSdrScale = capture.hdrSource ? 1.0f : paperWhite;
     double t0 = NowSeconds();
     auto lap = [&](int slot) { double t = NowSeconds(); ProfLap(slot, (t - t0) * 1000); t0 = t; };
+    weather.ProfBegin();
     capture.Update();
+    weather.ProfMark(0);
     lap(3);
     ID3D11ShaderResourceView* ly = nullptr;
     static const bool noLyrics = TestArg(L"--no-lyrics", 0) > 0;   // snapshot runs: measure the weather alone
@@ -120,18 +148,43 @@ void Overlay::Render(WindowTracker& tracker, double dt, POINT cursor, bool pause
         if (bound != lyricsTex.Get()) { g_text.BindTarget(lyricsTex.Get()); bound = lyricsTex.Get(); }
         if (kinetic::Frame(NowSeconds(), (float)dt, w, h, paperWhite, user.ly)) ly = lyricsSrv.Get();
     }
+    weather.ProfMark(1);
     lap(4);
     ID3D11RenderTargetView* out = snapRtv ? snapRtv.Get() : rtv_.Get();
     static const bool front = TestArg(L"--lyrics-front", 0) > 0;     // snapshot runs: lyrics in front of the glass
     weather.Frame(out, &capture, tracker, paperWhite, dt, cursor, ly, user.ly.glow, user.lyricsBehindGlass && !front,
                   ly ? kinetic::LettersSrv() : nullptr);
     lap(5);
-    if (snapRtv) return;
+    if (snapRtv) { weather.ProfEnd(); return; }
+    if (shownInCapture_) {
+        // every fourth frame: number it in the corner pixel and keep a copy, so the captures right after can take
+        // it back out (the desktop behind the glass updates ~70 times a second, plenty, at a quarter of the cost).
+        // Other frames get a black corner pixel, which reads as 'not one of ours'.
+        bool keep = frameNo_ % 4 == 0;
+        int slot = (frameNo_ / 4) % DesktopCapture::kRing, k = (frameNo_ / 4) % 8;
+        int w = rect.right - rect.left, h = rect.bottom - rect.top;
+        if (!capture.ring[slot]) MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, D3D11_BIND_SHADER_RESOURCE, capture.ring[slot], &capture.ringSrv[slot], nullptr, nullptr);
+        static ComPtr<ID3D11DeviceContext1> ctx1;
+        if (!ctx1) g_gpu.ctx.As(&ctx1);
+        float v = keep ? (1 + k) * DesktopCapture::kMarkStep : 0.0f;
+        float mark[4] = {v, v, v, 1};
+        D3D11_RECT r{0, 0, 1, 1};
+        if (ctx1) ctx1->ClearView(out, mark, &r, 1);
+        if (keep && capture.ring[slot]) {
+            ComPtr<ID3D11Resource> bb;
+            out->GetResource(&bb);
+            g_gpu.ctx->CopyResource(capture.ring[slot].Get(), bb.Get());
+            capture.ringFrame[slot] = k;
+        }
+        frameNo_++;
+    }
+    weather.ProfEnd();
     swap_->Present(0, 0);
     lap(6);
 }
 
 void Overlay::Destroy() {
+    if (waitable_) { CloseHandle(waitable_); waitable_ = nullptr; }
     rtv_.Reset(); visual_.Reset(); target_.Reset(); swap_.Reset();
     capture.Release();
     if (hwnd) DestroyWindow(hwnd);

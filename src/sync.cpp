@@ -84,7 +84,8 @@ struct Memory {
     double nextSave = 0;
 } M;
 
-std::wstring MemPath() { return AppDataDir() + L"\\sync.tsv"; }
+// (sync.tsv, the first version, is left alone: it holds offsets learned from a player without a timeline)
+std::wstring MemPath() { return AppDataDir() + L"\\sync2.tsv"; }
 
 void MemLoad() {
     M.loaded = true;
@@ -123,8 +124,9 @@ void MemSave() {
 
 std::wstring SongKey(const std::wstring& app, uint32_t track) { wchar_t b[16]; swprintf_s(b, L"%08x", track); return app + L"|" + b; }
 
-void MemRemember(double now) {
-    if (!M.enabled || std::abs(S.target - S.savedTarget) < 0.03) return;
+void MemRemember(double now, bool timeline) {
+    // without a player timeline the offset is just this play's start error, nothing to reuse
+    if (!M.enabled || !timeline ||std::abs(S.target - S.savedTarget) < 0.03) return;
     S.savedTarget = S.target;
     std::lock_guard<std::mutex> l(M.mu);
     M.m[SongKey(S.app, S.track)] = S.target;
@@ -359,7 +361,7 @@ bool Agrees(double o, double now, double minAge, double tol) {
 void Remember(double o, double now) { S.hist[S.histN++ % Tracker::kHist] = {now, o}; }
 
 void Evaluate(const NowPlaying& np, double now) {
-    if (S.ev.size() < 3 || S.on.size() < 300 || !np.playing || !S.haveCov) return;
+    if (S.ev.size() < 3 || S.on.size() < 300 || !np.playing || !np.located || !S.haveCov) return;   // unknown position: nothing to lock onto
     double hi = np.Position(now) - 0.1;   // the newest audio is still in the detector (look-ahead)
     bool sparse = np.Sparse(now);
     // How far off the clock may be, and how clearly the best shift must beat the runner-up. Picked on 79 songs with
@@ -397,7 +399,7 @@ void Evaluate(const NowPlaying& np, double now) {
                     S.locked = true;
                     S.conf = Clamp01(0.5f + (e.ratio - needRatio) + (e.z - 3) * 0.05f);
                     S.candN = 0;
-                    MemRemember(now);
+                    MemRemember(now, np.timeline);
                 }
             }
             Remember(e.o, now);
@@ -411,7 +413,7 @@ void Evaluate(const NowPlaying& np, double now) {
                 double t = (f.o + S.candO) * 0.5;
                 if (std::abs(t - S.target) > 0.015) S.target = t;
                 S.conf = Clamp01(std::max(S.conf, 0.5f + (f.z - 3) * 0.1f));
-                MemRemember(now);
+                MemRemember(now, np.timeline);
             }
             S.candO = f.o; S.candN = 1;
         }
@@ -561,7 +563,7 @@ RunResult RunOne(const std::vector<float>& pcm, uint32_t rate, const Lyrics& ly,
     size_t frames = pcm.size() / 2, chunk = rate / 100, pushed = 0;
     double dur = (double)frames / rate;
     NowPlaying np;
-    np.valid = true; np.playing = true; np.title = L"test"; np.artist = L"test"; np.duration = dur;
+    np.valid = true; np.playing = true; np.timeline = true; np.title = L"test"; np.artist = L"test"; np.duration = dur;
     np.app = browser ? L"chrome" : L"Spotify.exe";
     np.trackId = 0x5000 + seed;
     double nextReport = 0.15;

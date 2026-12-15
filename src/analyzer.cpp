@@ -1,5 +1,6 @@
 #include "analyzer.h"
 #include "common.h"
+#include "beat.h"
 #include "miniaudio.h"
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -147,6 +148,59 @@ struct Onsets {
     }
 };
 Onsets g_det;
+
+// ---------------------------------------------------------------- song fingerprint
+// 32-bit sub-fingerprints every 20 ms (Haitsma & Kalker): 33 log-spaced bands from 300 Hz to 3 kHz of an ~85 ms
+// frame; bit m = whether the energy difference between bands m and m+1 grew since the last frame. Loudness and EQ
+// cancel out, so the same moment of a song gives (nearly) the same bits every time it plays.
+struct Prints {
+    uint32_t rate = 48000;
+    int N = 4096, hop = 960;
+    std::vector<float> win, pend;
+    std::vector<std::complex<float>> fft;
+    uint64_t pendAt = 0;
+    int edge[34]{};
+    float prev[33]{};
+    bool havePrev = false;
+    std::vector<PrintFrame> out;
+    void Init(uint32_t r) {
+        rate = r; N = r >= 32000 ? 4096 : 2048; hop = (int)(r / 50);
+        win.resize(N); for (int i = 0; i < N; i++) win[i] = 0.5f - 0.5f * std::cos(6.2831853f * i / (N - 1));
+        fft.assign(N, {}); pend.clear(); pendAt = 0; havePrev = false; out.clear();
+        for (int m = 0; m <= 33; m++) {
+            double f = 300.0 * std::pow(3000.0 / 300.0, m / 33.0);
+            edge[m] = std::max(1, (int)std::lround(f * N / r));
+            if (m > 0 && edge[m] <= edge[m - 1]) edge[m] = edge[m - 1] + 1;
+        }
+    }
+    void Feed(const float* s, size_t n, uint64_t at) {
+        if (at != pendAt + pend.size()) { pend.clear(); pendAt = at; havePrev = false; }
+        pend.insert(pend.end(), s, s + n);
+        size_t used = 0;
+        while (pend.size() - used >= (size_t)N) { Frame(pend.data() + used, pendAt + used); used += hop; }
+        if (used) { pend.erase(pend.begin(), pend.begin() + used); pendAt += used; }
+    }
+    void Frame(const float* x, uint64_t at) {
+        for (int i = 0; i < N; i++) fft[i] = x[i] * win[i];
+        Fft(fft);
+        float e[33]; float total = 0;
+        for (int m = 0; m < 33; m++) {
+            float s = 0;
+            for (int k = edge[m]; k < edge[m + 1]; k++) s += std::norm(fft[k]);
+            e[m] = s; total += s;
+        }
+        uint32_t code = 0;
+        if (havePrev)
+            for (int m = 0; m < 32; m++) if ((e[m] - e[m + 1]) - (prev[m] - prev[m + 1]) > 0) code |= 1u << m;
+        std::copy(e, e + 33, prev);
+        havePrev = true;
+        out.push_back({((double)at + N * 0.5) / rate, code, std::sqrt(total / N)});
+    }
+};
+Prints g_prt;
+beat::Tracker g_beat;
+double g_beatBase = 0;
+std::vector<PrintFrame> g_prints;
 uint64_t g_read = 0;
 std::vector<float> g_scratch;
 std::vector<VocalFrame> g_onsets;
@@ -159,6 +213,7 @@ struct Run {
     struct Agc { float l = 1e-3f, m = 1e-3f, h = 1e-3f, t = 1e-3f; } pk;
     float lowA = 0.3f, highA = 0.3f, totSlow = 0.3f, flat = 0, flatA = -1, e3 = -1, eSong = -1;
     double lastKick = 0, lastHat = 0, lastDrop = 0, lastFrame = 0;
+    float beatGate = 0, quietT = 0; bool beatGap = false; int dropSeen = 0;
     std::vector<double> kickTimes;
     MusicState state;
 } g;
@@ -170,6 +225,9 @@ void Reset(uint32_t rate) {
 
     g = Run{};
     g_det.Init(rate);
+    g_prt.Init(rate);
+    g_beat.Init(rate, &Fft);
+    g_prints.clear();
     g_onsets.clear();
     g_scratch.reserve(kRing);
 }
@@ -186,7 +244,11 @@ void DetectOnsets() {
         base = g_base;
     }
     size_t had = g_det.out.size(), n = g_scratch.size();
-    if (n) g_det.Feed(g_scratch.data(), n, g_read);
+    if (n) { g_det.Feed(g_scratch.data(), n, g_read); g_prt.Feed(g_scratch.data(), n, g_read); g_beat.Feed(g_scratch.data(), n, g_read); }
+    g_beatBase = base;
+    for (auto& f : g_prt.out) { f.t += base; g_prints.push_back(f); }
+    g_prt.out.clear();
+    if (g_prints.size() > 1500) g_prints.erase(g_prints.begin(), g_prints.begin() + 500);   // nobody is reading them
     g_read += n;
     for (size_t i = had; i < g_det.out.size(); i++) {
         VocalFrame f = g_det.out[i];
@@ -317,6 +379,7 @@ bool Start() {
     LOG("analyzer: listening to the whole mix (own sounds included) at %u Hz", g_rate);
     return true;
 }
+const beat::Tracker& BeatTracker() { return g_beat; }   // for --beat-test's cost report
 void TestBegin(uint32_t sampleRate) { Reset(sampleRate); g_ok = true; g_test = true; }
 void TestPush(const float* s, uint32_t frames, int ch, double now) { Push(s, frames, ch, now); }
 
@@ -394,11 +457,26 @@ MusicState State(double now) {
         for (size_t i = 1; i < g.kickTimes.size(); i++) { double dd = g.kickTimes[i] - g.kickTimes[i - 1]; if (dd > 0.25 && dd < 1.5) iv[ni++] = dd; }
         if (ni >= 5) { std::sort(iv, iv + ni); S.bpm = (float)(60.0 / iv[ni / 2]); }
     }
+    // beat grid and shape from the tracker (speaker time = stream time + the capture clock). Loopback delivers nothing
+    // while the PC is silent: after 1.5 s of that the grid is forgotten, and everything fades out at once.
+    bool gapped = stale && now - g_lastSampleAt > 1.5;
+    if (gapped) { if (!g.beatGap) { g_beat.Gap(); g.beatGap = true; } } else g.beatGap = false;
+    g.quietT = quiet ? g.quietT + dt : 0.0f;   // the gaps between hits of a sparse beat are not silence
+    g.beatGate = Approach(g.beatGate, (stale || g.quietT > 0.3f) ? 0.0f : 1.0f, 6.0f, dt);
+    beat::Out bo = g_beat.Get(now - g_beatBase);
+    S.beatConf = bo.conf * g.beatGate; S.barConf = bo.barConf * g.beatGate;
+    S.build = bo.build * g.beatGate; S.breakdown = bo.breakdown * g.beatGate;
+    S.beatPeriod = bo.period; S.nextBeatAt = bo.nextAt > 0 ? bo.nextAt + g_beatBase : 0; S.beatIndex = bo.index;
+    if (bo.dropReturns != g.dropSeen) {   // the kick came back after a build-up: that is a drop too
+        g.dropSeen = bo.dropReturns;
+        if (ms - g.lastDrop > 1500) { S.drop = 1; g.lastDrop = ms; S.drops++; }
+    }
     return S;
 }
 
 std::vector<std::pair<double, float>> TakeVocalOnsets() { std::vector<std::pair<double, float>> v; for (auto& f : g_onsets) v.push_back({f.t, f.onset}); g_onsets.clear(); return v; }
 void TakeVocalFrames(std::vector<VocalFrame>& append) { append.insert(append.end(), g_onsets.begin(), g_onsets.end()); g_onsets.clear(); }
+void TakePrintFrames(std::vector<PrintFrame>& append) { append.insert(append.end(), g_prints.begin(), g_prints.end()); g_prints.clear(); }
 
 // Plays a quiet 1 kHz tone from this process for 2 s and measures how loud the capture hears it.
 // With the process excluded the level must not rise above the silence before it.

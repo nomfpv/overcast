@@ -100,6 +100,9 @@ public:
                ID3D11ShaderResourceView* letters = nullptr);   // letters: the sharp letters alone (collisions, caps)
     RECT monitorRect{}, workRect{};
     int index = 0;
+    void ProfBegin();                 // GPU timestamps: call before the desktop capture, then ProfMark(0) after it
+    void ProfMark(int pass);
+    void ProfEnd();                   // after the last GPU work of the frame (ring copy), before Present
 private:
     void BuildBolt();
     int w_ = 0, h_ = 0;
@@ -133,11 +136,14 @@ private:
     int capCur_ = 0, qw_ = 0, qh_ = 0;
     bool fxReady_ = false, boltDrawn_ = false;
     // GPU timing for snapshot runs (timestamp queries, read a few frames late)
-    ComPtr<ID3D11Query> tDisjoint_[4], tBegin_[4], tEnd_[4];
-    int tFrame_ = 0, tCount_ = 0;
-    double tSum_ = 0;
+    static constexpr int kProf = 11;   // per-pass GPU timing: capture, lyric layer, sim, field+fog, lyric scene, shafts+bolt, composite, piles, rain, snow
+    ComPtr<ID3D11Query> tDisjoint_[4], tStamp_[4][kProf + 1];
+    int tFrame_ = 0, tCount_ = 0, tk_ = 0;
+    bool profLyrics_ = false; float profLw_ = 0;
+    double tSum_ = 0, tPass_[kProf] = {};
     GlassSim glass_;
     int shakeSeen_ = 0;
+    float lastWater_ = -1;            // water-on-glass amount last frame, to thin the pane when it goes down
     std::future<void> stepJob_;       // declared after glass_: destroyed first, so it waits for a running step
     double stepMs_ = 0;
     int stepN_ = 0;
