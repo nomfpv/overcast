@@ -10,6 +10,7 @@
 #include "textfx.h"
 #include "analyzer.h"
 #include "sync.h"
+#include "beat.h"
 #include "lyric_sfx.h"
 #include <shellapi.h>
 #include <dwmapi.h>
@@ -36,7 +37,15 @@ void LogLine(const char* fmt, ...) {
         // OVERCAST_LOG=<path> sends the log elsewhere, so several test runs can go on side by side
         wchar_t alt[MAX_PATH];
         DWORD n = GetEnvironmentVariableW(L"OVERCAST_LOG", alt, MAX_PATH);
-        g_log = _wfopen(n > 0 && n < MAX_PATH ? alt : (AppDataDir() + L"\\log.txt").c_str(), L"w");
+        // every run that is not the plain overlay (any other --flag: snapshot, demo, tests) logs to log-test.txt, so the live log survives
+        bool testRun = false;
+        int ac = 0;
+        if (wchar_t** av = CommandLineToArgvW(GetCommandLineW(), &ac)) {
+            for (int i = 1; i < ac; i++)
+                if (wcsncmp(av[i], L"--", 2) == 0 && wcscmp(av[i], L"--settings") != 0 && wcscmp(av[i], L"--show-in-capture") != 0) testRun = true;
+            LocalFree(av);
+        }
+        g_log = _wfopen(n > 0 && n < MAX_PATH ? alt : (AppDataDir() + (testRun ? L"\\log-test.txt" : L"\\log.txt")).c_str(), L"w");
     }
     if (g_log) { fprintf(g_log, "%8.3f %s\n", NowSeconds(), buf); fflush(g_log); }
 }
@@ -166,7 +175,7 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 struct Prof {
     static constexpr int N = 10;
     const char* names[N] = {"sky", "tracker", "overlays", "capture", "lyrics", "weather", "present", "ui", "audio", "wait"};
-    double acc[N] = {}, worst = 0, busy = 0, since = 0;
+    double acc[N] = {}, cur[N] = {}, worstParts[N] = {}, worst = 0, busy = 0, since = 0;
     int frames = 0;
 } g_prof;
 
@@ -217,8 +226,10 @@ void RunFrame() {
     if (g_fpsAcc > 0.5) { g_fps = (float)(g_fpsFrames / g_fpsAcc); g_fpsAcc = 0; g_fpsFrames = 0; }
 
     auto t0 = NowSeconds();
-    auto lap = [&](int slot) { double t = NowSeconds(); g_prof.acc[slot] += (t - t0) * 1000; t0 = t; };
+    for (double& c : g_prof.cur) c = 0;
+    auto lap = [&](int slot) { double t = NowSeconds(); double ms = (t - t0) * 1000; g_prof.acc[slot] += ms; g_prof.cur[slot] += ms; t0 = t; };
     g_gpu.CheckShaderReload();
+    if (!g_snapshotMode && ui::TakeHandEdit()) g_sky.eff.EaseWeather(g_settings, 1000.0f);   // a slider applies at once
     g_sky.Update(g_settings, dt, (int)g_overlays.size());
     lap(0);
     g_tracker.Update(dt);
@@ -243,7 +254,8 @@ void RunFrame() {
     HRESULT removed = g_gpu.device->GetDeviceRemovedReason();
     if (FAILED(removed)) { LOG("GPU device removed: 0x%08X", (unsigned)removed); g_running = false; }
     double busy = (NowSeconds() - now) * 1000;
-    g_prof.busy += busy; g_prof.worst = std::max(g_prof.worst, busy); g_prof.frames++;
+    g_prof.busy += busy; g_prof.frames++;
+    if (busy > g_prof.worst && g_prof.frames > 1) { g_prof.worst = busy; for (int k = 0; k < Prof::N; k++) g_prof.worstParts[k] = g_prof.cur[k]; }
     if (!g_snapshotMode) WaitForNextRefresh(now);
     lap(9);
     if (g_settings.fpsCap > 0) {
@@ -253,6 +265,9 @@ void RunFrame() {
     if (now - g_prof.since > 10 && g_prof.frames > 0) {
         char line[512]; int n = snprintf(line, sizeof line, "frame: %.0f fps, cpu busy avg %.2f worst %.2f ms |", g_fps, g_prof.busy / g_prof.frames, g_prof.worst);
         for (int k = 0; k < Prof::N; k++) n += snprintf(line + n, sizeof line - n, " %s %.2f", g_prof.names[k], g_prof.acc[k] / g_prof.frames);
+        LOG("%s", line);
+        n = snprintf(line, sizeof line, "frame: worst one was");
+        for (int k = 0; k < Prof::N; k++) if (g_prof.worstParts[k] > 0.3) n += snprintf(line + n, sizeof line - n, " %s %.2f", g_prof.names[k], g_prof.worstParts[k]);
         LOG("%s", line);
         g_prof = Prof{};
         g_prof.since = now;
@@ -283,7 +298,7 @@ void BuildOverlays() {
 }
 
 // other files report how long their parts of a frame took (slots as in Prof::names)
-void ProfLap(int slot, double ms) { g_prof.acc[slot] += ms; }
+void ProfLap(int slot, double ms) { g_prof.acc[slot] += ms; g_prof.cur[slot] += ms; }
 
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
@@ -362,6 +377,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (argc > 1 && std::wstring(argv[1]) == L"--lyrics-idle-probe") return lyrics::ProbeIdle();
     // --sync-test <audio> <lrc | "artist|title"> ...: offline lyric-sync harness (see sync.h), then exit
     if (int r = sync::RunTest(argc, argv); r >= 0) return r;
+    if (int r = media::RunTest(argc, argv); r >= 0) return r;   // --media-test [--out f.tsv]: scripted players through the song clock
+    // --beat-test <audio> [--out f.tsv]: offline tempo / beat tracker check (see beat.h)
+    if (int r = beat::RunTest(argc, argv); r >= 0) return r;
+    // --ui-snapshot out.png [--ui-tab N ...]: the settings window drawn offscreen, no window, nothing else started (see ui.h)
+    if (int r = ui::RunSnapshot(argc, argv); r >= 0) return r;
     // --loopback-test: does the analyzer hear our own sound? (plays a quiet 2 s tone, logs the levels)
     for (int i = 1; i < argc; i++) if (std::wstring(argv[i]) == L"--loopback-test") { analyzer::Start(); double d = analyzer::SelfTest(); analyzer::Stop(); return d > 0.005 ? 1 : 0; }
     // --style-test "artist" "title": fetch the lyrics and log which art direction the song would get, and why

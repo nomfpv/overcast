@@ -31,6 +31,10 @@ private:
     ComPtr<IDCompositionVisual> visual_;
     ComPtr<ID3D11RenderTargetView> rtv_;
     bool visible_ = true;
+    HANDLE waitable_ = nullptr;      // signalled when this monitor can take another frame without Present blocking
+    double skippedDt_ = 0;           // time of ticks this monitor sat out, handed to its next frame
+    bool shownInCapture_ = false;    // display affinity currently lets screen capture see this window
+    int frameNo_ = 0;                // frames presented while visible to capture (numbers the corner marker)
 };
 
 float QueryPaperWhite(HMONITOR mon); // SDR white level in scRGB units (1.0 = 80 nits)

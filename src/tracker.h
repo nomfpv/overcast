@@ -29,4 +29,5 @@ private:
     std::vector<LedgeSpan> spans_;
     std::vector<ShedEvent> sheds_;
     int SlotFor(HWND h);
+    double sinceScan_ = 0.1;   // time since the last full scan of the windows (the frames between reuse its result)
 };

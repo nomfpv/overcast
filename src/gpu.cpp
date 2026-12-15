@@ -1,11 +1,64 @@
 #include "gpu.h"
 #include <d3dcompiler.h>
 #include <filesystem>
+#include <fstream>
+#include <regex>
+#include <thread>
+#include <mutex>
+#include <atomic>
 
 Gpu g_gpu;
 
+// Shaders compiled ahead on a background thread, so the first frame that uses an effect does not stall for the
+// 10-20 ms a compile takes. Keyed like the cache: "file:entry".
+namespace {
+std::mutex g_preMu;
+std::unordered_map<std::string, ComPtr<ID3DBlob>> g_pre;
+std::atomic<int> g_preGen{0};
+ComPtr<ID3DBlob> TakePre(const std::string& key) {
+    std::lock_guard<std::mutex> l(g_preMu);
+    auto it = g_pre.find(key);
+    return it == g_pre.end() ? nullptr : it->second;
+}
+}
+
+void Gpu::Precompile() {
+    int gen = ++g_preGen;
+    std::wstring dir = shaderDir;
+    { std::lock_guard<std::mutex> l(g_preMu); g_pre.clear(); }
+    std::thread([this, gen, dir] {
+        namespace fs = std::filesystem;
+        double t0 = NowSeconds();
+        int n = 0;
+        // entry points follow a naming rule: VS, PS, CS, or those with a suffix (PS_Composite, CS_Rain, ...)
+        std::regex decl(R"((?:^|\n)[ \t]*(?:\[[^\]]*\][ \t]*)?[\w<>]+[ \t]+((?:VS|PS|CS)(?:_\w+)?)[ \t]*\()");
+        std::error_code ec;
+        for (auto& f : fs::directory_iterator(dir, ec)) {
+            if (f.path().extension() != L".hlsl") continue;
+            std::ifstream in(f.path(), std::ios::binary);
+            std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            std::string file = Narrow(f.path().filename().wstring());
+            for (std::sregex_iterator it(src.begin(), src.end(), decl), end; it != end; ++it) {
+                if (g_preGen != gen) return;   // shaders changed again: a newer pass takes over
+                std::string entry = (*it)[1];
+                const char* profile = entry[0] == 'V' ? "vs_5_0" : entry[0] == 'P' ? "ps_5_0" : "cs_5_0";
+                auto blob = Compile(file.c_str(), entry.c_str(), profile);
+                if (!blob) continue;
+                std::lock_guard<std::mutex> l(g_preMu);
+                g_pre[file + ":" + entry] = blob;
+                n++;
+            }
+        }
+        LOG("shaders: %d compiled ahead in %.2f s", n, NowSeconds() - t0);
+    }).detach();
+}
+
 static std::wstring FindShaderDir() {
     namespace fs = std::filesystem;
+    // OVERCAST_SHADERS=<dir>: test runs try shader edits in a copy, without the running overlay reloading them
+    wchar_t env[MAX_PATH];
+    DWORD en = GetEnvironmentVariableW(L"OVERCAST_SHADERS", env, MAX_PATH);
+    if (en > 0 && en < MAX_PATH && fs::exists(env)) return env;
     // Prefer the source tree so shaders can be edited live while the app runs.
     std::wstring src = Widen(OVERCAST_SOURCE_DIR) + L"\\shaders";
     if (fs::exists(src)) return src;
@@ -74,6 +127,7 @@ bool Gpu::Init() {
     shaderDir = FindShaderDir();
     lastStamp_ = ShaderStamp(shaderDir);
     LOG("shaders from %s", Narrow(shaderDir).c_str());
+    Precompile();
     return true;
 }
 
@@ -87,6 +141,7 @@ void Gpu::CheckShaderReload() {
         cache_.clear();
         shaderGeneration++;
         LOG("shaders changed, reloading");
+        Precompile();
     }
 }
 
@@ -117,7 +172,8 @@ ID3D11VertexShader* Gpu::VS(const char* file, const char* entry) {
     std::string key = std::string(file) + ":" + entry;
     auto& e = cache_[key];
     if (!e.obj && !e.failed) {
-        auto blob = Compile(file, entry, "vs_5_0");
+        auto blob = TakePre(key);
+        if (!blob) { double t0 = NowSeconds(); blob = Compile(file, entry, "vs_5_0"); LOG("shader %s compiled during a frame (%.1f ms)", key.c_str(), (NowSeconds() - t0) * 1000); }
         if (!blob) blob = CompileFallback("VS", "vs_5_0");
         ComPtr<ID3D11VertexShader> s;
         if (blob && SUCCEEDED(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s))) e.obj = s;
@@ -130,7 +186,8 @@ ID3D11PixelShader* Gpu::PS(const char* file, const char* entry) {
     std::string key = std::string(file) + ":" + entry;
     auto& e = cache_[key];
     if (!e.obj && !e.failed) {
-        auto blob = Compile(file, entry, "ps_5_0");
+        auto blob = TakePre(key);
+        if (!blob) { double t0 = NowSeconds(); blob = Compile(file, entry, "ps_5_0"); LOG("shader %s compiled during a frame (%.1f ms)", key.c_str(), (NowSeconds() - t0) * 1000); }
         if (!blob) blob = CompileFallback("PS", "ps_5_0");
         ComPtr<ID3D11PixelShader> s;
         if (blob && SUCCEEDED(device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s))) e.obj = s;
@@ -143,7 +200,8 @@ ID3D11ComputeShader* Gpu::CS(const char* file, const char* entry) {
     std::string key = std::string(file) + ":" + entry;
     auto& e = cache_[key];
     if (!e.obj && !e.failed) {
-        auto blob = Compile(file, entry, "cs_5_0");
+        auto blob = TakePre(key);
+        if (!blob) { double t0 = NowSeconds(); blob = Compile(file, entry, "cs_5_0"); LOG("shader %s compiled during a frame (%.1f ms)", key.c_str(), (NowSeconds() - t0) * 1000); }
         if (!blob) blob = CompileFallback("CS", "cs_5_0");
         ComPtr<ID3D11ComputeShader> s;
         if (blob && SUCCEEDED(device->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &s))) e.obj = s;

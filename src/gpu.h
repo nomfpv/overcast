@@ -16,6 +16,7 @@ struct Gpu {
 
     bool Init();
     void CheckShaderReload(); // call once per frame; cheap
+    void Precompile();        // compile every shader on a background thread (first use then costs nothing)
 
     ID3D11VertexShader* VS(const char* file, const char* entry);
     ID3D11PixelShader* PS(const char* file, const char* entry);

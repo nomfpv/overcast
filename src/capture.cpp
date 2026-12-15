@@ -109,6 +109,9 @@ bool DesktopCapture::Update() {
         if (NowSeconds() > retryAt_) Open();
         if (!dup_) return false;
     }
+    // compensating: the desktop changes every frame (our weather is in it), but only every fourth frame is kept
+    // for taking it back out, so the frames in between are not even acquired
+    if (compensate && !processNow && !justShown) return false;
     DXGI_OUTDUPL_FRAME_INFO info;
     ComPtr<IDXGIResource> res;
     HRESULT hr = dup_->AcquireNextFrame(0, &info, &res);
@@ -126,7 +129,45 @@ bool DesktopCapture::Update() {
         D3D11_TEXTURE2D_DESC fd;
         frame->GetDesc(&fd);
         auto* ctx = g_gpu.ctx.Get();
-        if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (int)fd.Width == w_ && (int)fd.Height == h_) {
+        if (compensate && (int)fd.Width == w_ && (int)fd.Height == h_) {
+            if (!raw_ || rawDesc_.Format != fd.Format) {
+                D3D11_TEXTURE2D_DESC rd = fd;
+                rd.BindFlags = D3D11_BIND_SHADER_RESOURCE; rd.MiscFlags = 0; rd.CPUAccessFlags = 0; rd.Usage = D3D11_USAGE_DEFAULT;
+                rd.MipLevels = 1; rd.ArraySize = 1;
+                raw_.Reset(); rawSrv_.Reset();
+                g_gpu.device->CreateTexture2D(&rd, nullptr, &raw_);
+                if (raw_) g_gpu.device->CreateShaderResourceView(raw_.Get(), nullptr, &rawSrv_);
+                rawDesc_ = rd;
+                if (!unCb_) MakeConstant(48, unCb_);
+            }
+            if (rawSrv_) {
+                ctx->CopyResource(raw_.Get(), frame.Get());
+                struct { float scale, srgb, maxA, clean; int slot[4]; float step, pad[3]; } c{};
+                bool srgb = fd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+                c.scale = srgb ? g_captureSdrScale : 1.0f; c.srgb = srgb ? 1.0f : 0.0f;
+                c.maxA = srgb ? 0.8f : 0.95f;   // 8-bit captures lose too much precision under thick weather
+                c.clean = justShown ? 1.0f : 0.0f;
+                for (int i = 0; i < kRing; i++) c.slot[i] = ringSrv[i] ? ringFrame[i] : -1;
+                c.step = kMarkStep;
+                Upload(unCb_.Get(), &c, sizeof c);
+                justShown = false;
+                D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
+                ctx->RSSetViewports(1, &vp);
+                ctx->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+                ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ctx->IASetInputLayout(nullptr);
+                ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+                ctx->PSSetShader(g_gpu.PS("uncomposite.hlsl", "PS_Uncomposite"), nullptr, 0);
+                ID3D11ShaderResourceView* srvs[5] = {rawSrv_.Get(), ringSrv[0].Get(), ringSrv[1].Get(), ringSrv[2].Get(), ringSrv[3].Get()};
+                ctx->PSSetShaderResources(0, 5, srvs);
+                ctx->PSSetConstantBuffers(0, 1, unCb_.GetAddressOf());
+                ctx->Draw(3, 0);
+                ID3D11ShaderResourceView* nul[5] = {};
+                ctx->PSSetShaderResources(0, 5, nul);
+                ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            }
+        } else if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (int)fd.Width == w_ && (int)fd.Height == h_) {
             ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
         } else {
             // 8-bit source: convert sRGB to linear scRGB in a full-screen pass

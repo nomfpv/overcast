@@ -15,11 +15,27 @@ struct DesktopCapture {
     bool available = false;
     bool hdrSource = false;  // true when duplication delivers FP16 scRGB directly
 
+    // Screen sharing: when the overlay is visible to capture, the duplicated desktop contains our own weather.
+    // The overlay keeps its last outputs here (premultiplied, with a frame number in pixel 0,0) and Update()
+    // takes the weather back out, so the glass never refracts or dims itself.
+    static constexpr int kRing = 4;
+    bool compensate = false;
+    bool justShown = false;                   // the overlay was hidden until now: this capture is clean
+    bool processNow = true;                   // compensating: only the captures right after a kept frame are worth reading
+    ComPtr<ID3D11Texture2D> ring[kRing];
+    ComPtr<ID3D11ShaderResourceView> ringSrv[kRing];
+    int ringFrame[kRing] = {-1, -1, -1, -1};  // frame number (mod 8) held by each slot
+    static constexpr float kMarkStep = 0.02f;   // a near-black pixel in the corner, 1..8 steps
+
 private:
     bool Open();
     HMONITOR mon_{};
     int w_ = 0, h_ = 0;
     ComPtr<IDXGIOutputDuplication> dup_;
     ComPtr<ID3D11RenderTargetView> rtv_;
+    ComPtr<ID3D11Texture2D> raw_;             // the captured frame as it came (for taking the weather out)
+    ComPtr<ID3D11ShaderResourceView> rawSrv_;
+    D3D11_TEXTURE2D_DESC rawDesc_{};
+    ComPtr<ID3D11Buffer> unCb_;
     double retryAt_ = 0;
 };

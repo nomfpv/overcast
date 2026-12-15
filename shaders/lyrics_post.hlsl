@@ -4,6 +4,7 @@ Texture2D<float4> gA : register(t0);
 Texture2D<float4> gB : register(t1);
 Texture2D<float4> gC : register(t2);
 Texture2D<float4> gD : register(t3);
+Texture2D<float4> gE : register(t4);   // the afterglow (half resolution)
 SamplerState gLin : register(s0);
 cbuffer Post : register(b0) {
     float2 gTexel; float gThreshold; float gKnee;
@@ -11,6 +12,7 @@ cbuffer Post : register(b0) {
     float2 gShadowOff; float gPw; float gTime;
     float gWeight; float gGrain; float gScan; float _pad;
     float2 gCenter; float2 gRes;
+    float gStreak; float gHeat; float gTear; float gTrail;
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -47,10 +49,25 @@ float4 PS_Up(VOut i) : SV_Target {
     return float4(c / 16 * gWeight, 0);
 }
 
+// afterglow: blended into the half-res trail buffer with dst = src + dst * decay (the blend factor); weight = 1 - decay
+float4 PS_Trail(VOut i) : SV_Target { return float4(gA.SampleLevel(gLin, i.uv, 0).rgb * gWeight, 0); }
+
 float Hash(float2 p) { p = frac(p * float2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return frac((p.x + p.y) * p.x); }
 
 float4 PS_Composite(VOut i) : SV_Target {
     float2 uv = i.uv;
+    // heat shimmer (a build): slow vertical waves that push the picture sideways a few pixels
+    if (gHeat > 0.001) {
+        uv.x += gHeat * 0.0024 * sin(uv.y * 130 + gTime * 11 + sin(uv.x * 7 + gTime) * 2.0);
+        uv.y += gHeat * 0.0010 * sin(uv.x * 95 - gTime * 8);
+    }
+    // scan tear (a drop): some horizontal bands slip sideways for a few frames
+    if (gTear > 0.001) {
+        float st = floor(gTime * 24);
+        float b1 = floor(i.uv.y * 22), b2 = floor(i.uv.y * 90);
+        float h1 = Hash(float2(b1, st)), h2 = Hash(float2(b2 + 31, st));
+        uv.x += gTear * ((h1 > 0.7 ? (Hash(float2(b1 + 7, st)) - 0.5) * 0.07 : 0) + (h2 > 0.9 ? (Hash(float2(b2 + 3, st)) - 0.5) * 0.12 : 0));
+    }
     // chromatic split: red and blue pulled apart along the line from the centre of the action
     float2 dir = (uv - gCenter) * float2(gRes.x / gRes.y, 1);
     float2 off = dir * gChroma * 0.010 * float2(gRes.y / gRes.x, 1) + float2(gChroma * 0.0012, 0);
@@ -71,6 +88,17 @@ float4 PS_Composite(VOut i) : SV_Target {
     float ambient = saturate(gC.SampleLevel(gLin, uv, 0).a * 2.2);
     float sh = saturate(max(contact * 0.85, ambient * 0.55)) * gShadow;
     float3 bloom = gD.SampleLevel(gLin, uv, 0).rgb * gGlow * (1 + gFlash * 2.5);
+    // light streaks: the bloom of the bright parts smeared sideways (anamorphic), 7 taps a side that widen
+    if (gStreak > 0.004) {
+        float3 sk = 0;
+        [unroll] for (int k = 0; k < 7; k++) {
+            float o = 0.006 * pow(1.55, k), w = exp(-0.42 * k);
+            sk += (gC.SampleLevel(gLin, uv + float2(o, 0), 0).rgb + gC.SampleLevel(gLin, uv - float2(o, 0), 0).rgb) * w;
+        }
+        bloom += sk * 0.22 * gStreak * gGlow;
+    }
+    // afterglow: what is left in the trail beyond this frame's own glow
+    if (gTrail > 0.01) bloom += max(0, gE.SampleLevel(gLin, uv, 0).rgb - gD.SampleLevel(gLin, uv, 0).rgb) * gTrail * 1.1;
     // long, faint halo gradients would band once the compositor quantises them: add triangular dither of about one
     // 8-bit step, only where there is glow
     float2 px = uv * gRes;

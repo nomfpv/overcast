@@ -8,7 +8,9 @@ namespace kpost {
 namespace {
 struct Tex { ComPtr<ID3D11Texture2D> t; ComPtr<ID3D11ShaderResourceView> srv; ComPtr<ID3D11RenderTargetView> rtv; int w = 0, h = 0; };
 constexpr int kMips = 5;
-Tex g_front, g_back, g_mip[kMips];
+Tex g_front, g_back, g_mip[kMips], g_trail;   // g_trail: half resolution, the afterglow's own feedback
+ComPtr<ID3D11BlendState> g_trailBlend;   // dst = src + dst * blend factor
+bool g_trailDirty = true;               // the trail buffer holds something that must be cleared before it is used again
 ComPtr<ID2D1Bitmap1> g_frontBmp, g_backBmp;
 ComPtr<ID3D11RenderTargetView> g_outRtv;
 ID3D11Texture2D* g_out = nullptr;
@@ -22,6 +24,7 @@ struct CB {
     float shadowOff[2], pw, time;
     float weight, grain, scan, pad1;
     float center[2], res[2];
+    float streak, heat, tear, trail;
 };
 
 bool Make(Tex& x, int w, int h) {
@@ -43,7 +46,14 @@ bool Prepare(ID3D11Texture2D* out) {
     g_outRtv.Reset(); g_frontBmp.Reset(); g_backBmp.Reset();
     if (!(d.BindFlags & D3D11_BIND_RENDER_TARGET)) return false;
     if (FAILED(g_gpu.device->CreateRenderTargetView(out, nullptr, &g_outRtv))) return false;
-    if (!Make(g_front, g_w, g_h) || !Make(g_back, g_w / 2, g_h / 2)) return false;
+    if (!Make(g_front, g_w, g_h) || !Make(g_back, g_w / 2, g_h / 2) || !Make(g_trail, g_w / 2, g_h / 2)) return false;
+    g_trailDirty = true;
+    if (!g_trailBlend) {
+        D3D11_BLEND_DESC bd{}; auto& rt = bd.RenderTarget[0];
+        rt.BlendEnable = TRUE; rt.SrcBlend = D3D11_BLEND_ONE; rt.DestBlend = D3D11_BLEND_BLEND_FACTOR; rt.BlendOp = D3D11_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D11_BLEND_ZERO; rt.DestBlendAlpha = D3D11_BLEND_ZERO; rt.BlendOpAlpha = D3D11_BLEND_OP_ADD; rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        g_gpu.device->CreateBlendState(&bd, &g_trailBlend);
+    }
     for (int i = 0; i < kMips; i++) if (!Make(g_mip[i], g_w >> (i + 1), g_h >> (i + 1))) return false;
     if (!g_cb) MakeConstant(sizeof(CB), g_cb);
     g_frontBmp = g_text.TargetFor(g_front.t.Get());
@@ -60,7 +70,7 @@ ID3D11ShaderResourceView* FrontSrv() { return g_ok ? g_front.srv.Get() : nullptr
 void Run(const Params& p) {
     if (!g_ok) return;
     auto* ctx = g_gpu.ctx.Get();
-    ID3D11ShaderResourceView* nul[4] = {};
+    ID3D11ShaderResourceView* nul[5] = {};
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
     ctx->RSSetState(g_gpu.raster.Get());
@@ -70,13 +80,14 @@ void Run(const Params& p) {
     CB cb{};
     cb.threshold = p.threshold; cb.knee = 0.35f; cb.glow = p.glow; cb.chroma = p.chroma; cb.flash = p.flash; cb.shadow = p.shadow;
     cb.shadowOff[0] = 0; cb.shadowOff[1] = 0.006f; cb.pw = p.pw; cb.time = p.time; cb.grain = p.grain;
+    cb.streak = p.streak; cb.heat = p.heat; cb.tear = p.tear; cb.trail = p.trail;
     cb.scan = p.scan; cb.center[0] = p.cx; cb.center[1] = p.cy; cb.res[0] = (float)g_w; cb.res[1] = (float)g_h;
     auto pass = [&](const char* ps, const Tex* src, ID3D11RenderTargetView* dst, int w, int h, ID3D11BlendState* blend, float weight) {
         D3D11_VIEWPORT vp{0, 0, (float)w, (float)h, 0, 1};
         ctx->RSSetViewports(1, &vp);
         cb.texel[0] = src ? 1.0f / src->w : 0; cb.texel[1] = src ? 1.0f / src->h : 0; cb.weight = weight;
         Upload(g_cb.Get(), &cb, sizeof cb);
-        ctx->PSSetShaderResources(0, 4, nul);
+        ctx->PSSetShaderResources(0, 5, nul);
         ctx->OMSetRenderTargets(1, &dst, nullptr);
         ctx->OMSetBlendState(blend, nullptr, 0xffffffff);
         if (src) ctx->PSSetShaderResources(0, 1, src->srv.GetAddressOf());
@@ -88,20 +99,39 @@ void Run(const Params& p) {
     for (int i = 1; i < kMips; i++) pass("PS_Down", &g_mip[i - 1], g_mip[i].rtv.Get(), g_mip[i].w, g_mip[i].h, g_gpu.blendOpaque.Get(), 1);
     static const float upW[kMips] = {0, 0.85f, 0.65f, 0.55f, 0.5f};
     for (int i = kMips - 1; i >= 1; i--) pass("PS_Up", &g_mip[i], g_mip[i - 1].rtv.Get(), g_mip[i - 1].w, g_mip[i - 1].h, g_gpu.blendAdd.Get(), upW[i]);
+    // afterglow: the finished bloom of this frame is blended into a half-resolution buffer that fades by exp(-dt / tau) each
+    // frame (dst = src * (1 - decay) + dst * decay, so a static word settles at its own brightness and only what has
+    // moved away leaves a trail); the composite adds what is left beyond the current frame. One extra half-res pass.
+    if (p.trail > 0.01f && g_trailBlend) {
+        if (g_trailDirty) { const float z[4] = {0, 0, 0, 0}; ctx->ClearRenderTargetView(g_trail.rtv.Get(), z); g_trailDirty = false; }
+        float decay = std::exp(-std::max(1e-3f, p.dt) / std::max(0.05f, p.trailTau));
+        const float bf[4] = {decay, decay, decay, decay};
+        D3D11_VIEWPORT tv{0, 0, (float)g_trail.w, (float)g_trail.h, 0, 1};
+        ctx->RSSetViewports(1, &tv);
+        cb.texel[0] = 1.0f / g_mip[0].w; cb.texel[1] = 1.0f / g_mip[0].h; cb.weight = 1 - decay;
+        Upload(g_cb.Get(), &cb, sizeof cb);
+        ctx->PSSetShaderResources(0, 5, nul);
+        ID3D11RenderTargetView* tr = g_trail.rtv.Get();
+        ctx->OMSetRenderTargets(1, &tr, nullptr);
+        ctx->OMSetBlendState(g_trailBlend.Get(), bf, 0xffffffff);
+        ctx->PSSetShaderResources(0, 1, g_mip[0].srv.GetAddressOf());
+        ctx->PSSetShader(g_gpu.PS("lyrics_post.hlsl", "PS_Trail"), nullptr, 0);
+        ctx->Draw(3, 0);
+    } else g_trailDirty = true;
     // composite
     D3D11_VIEWPORT vp{0, 0, (float)g_w, (float)g_h, 0, 1};
     ctx->RSSetViewports(1, &vp);
     cb.texel[0] = 1.0f / g_w; cb.texel[1] = 1.0f / g_h;
     Upload(g_cb.Get(), &cb, sizeof cb);
-    ctx->PSSetShaderResources(0, 4, nul);
+    ctx->PSSetShaderResources(0, 5, nul);
     ID3D11RenderTargetView* o = g_outRtv.Get();
     ctx->OMSetRenderTargets(1, &o, nullptr);
     ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
-    ID3D11ShaderResourceView* srvs[4] = {g_front.srv.Get(), g_back.srv.Get(), g_mip[2].srv.Get(), g_mip[0].srv.Get()};
-    ctx->PSSetShaderResources(0, 4, srvs);
+    ID3D11ShaderResourceView* srvs[5] = {g_front.srv.Get(), g_back.srv.Get(), g_mip[2].srv.Get(), g_mip[0].srv.Get(), g_trail.srv.Get()};
+    ctx->PSSetShaderResources(0, 5, srvs);
     ctx->PSSetShader(g_gpu.PS("lyrics_post.hlsl", "PS_Composite"), nullptr, 0);
     ctx->Draw(3, 0);
-    ctx->PSSetShaderResources(0, 4, nul);
+    ctx->PSSetShaderResources(0, 5, nul);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
     ctx->OMSetBlendState(nullptr, nullptr, 0xffffffff);
 }
@@ -124,46 +154,76 @@ void TimerEnd() {
     q.used = true;
     g_qi = (g_qi + 1) % 6;
 }
-bool Dump(const std::wstring& path, const std::wstring& background, float pw) {
+// Test aid. OVERCAST_LYRICS_DUMP_SCALE=0.5 writes half-size frames (2x2 box average), OVERCAST_LYRICS_DUMP_FMT=bmp writes
+// uncompressed BMP (ffmpeg reads it directly, almost no encode cost) instead of PNG. Conversion uses lookup tables.
+bool Dump(const std::wstring& path0, const std::wstring& background, float pw) {
     if (!g_out) return false;
+    static const float scaleEnv = [] { wchar_t b[16]; return GetEnvironmentVariableW(L"OVERCAST_LYRICS_DUMP_SCALE", b, 16) ? (float)_wtof(b) : 1.0f; }();
+    static const bool bmp = [] { wchar_t b[16]; return GetEnvironmentVariableW(L"OVERCAST_LYRICS_DUMP_FMT", b, 16) && !_wcsicmp(b, L"bmp"); }();
+    std::wstring path = path0;
+    if (bmp) { size_t d = path.rfind(L'.'); if (d != std::wstring::npos) path = path.substr(0, d) + L".bmp"; }
     D3D11_TEXTURE2D_DESC d{}; g_out->GetDesc(&d);
-    d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0; d.MipLevels = 1;
-    ComPtr<ID3D11Texture2D> st;
-    if (FAILED(g_gpu.device->CreateTexture2D(&d, nullptr, &st))) return false;
+    static ComPtr<ID3D11Texture2D> st; static UINT stW = 0, stH = 0;   // the staging copy is kept between frames
+    if (!st || stW != d.Width || stH != d.Height) {
+        D3D11_TEXTURE2D_DESC sd = d; sd.BindFlags = 0; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; sd.MiscFlags = 0; sd.MipLevels = 1;
+        st.Reset(); if (FAILED(g_gpu.device->CreateTexture2D(&sd, nullptr, &st))) return false; stW = d.Width; stH = d.Height;
+    }
     g_gpu.ctx->CopySubresourceRegion(st.Get(), 0, 0, 0, 0, g_out, 0, nullptr);
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(g_gpu.ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &m))) return false;
     UINT w = d.Width, h = d.Height;
+    int div = scaleEnv <= 0.3f ? 4 : scaleEnv <= 0.75f ? 2 : 1;
+    UINT ow = w / div, oh = h / div;
     ComPtr<IWICImagingFactory> wic;
-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
-    static std::vector<BYTE> bg; static std::wstring bgPath;
-    if (bgPath != background) {
-        bgPath = background; bg.assign((size_t)w * h * 4, 30);
+    if (!bmp) CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+    static std::vector<BYTE> bg; static std::wstring bgPath; static UINT bgW = 0;
+    if (bgPath != background || bgW != ow) {
+        bgPath = background; bgW = ow; bg.assign((size_t)ow * oh * 4, 30);
+        ComPtr<IWICImagingFactory> wf; CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wf));
         ComPtr<IWICBitmapDecoder> dec; ComPtr<IWICBitmapFrameDecode> fr; ComPtr<IWICFormatConverter> cv; ComPtr<IWICBitmapScaler> sc;
-        if (wic && SUCCEEDED(wic->CreateDecoderFromFilename(background.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
-            SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(wic->CreateFormatConverter(&cv)) &&
+        if (wf && SUCCEEDED(wf->CreateDecoderFromFilename(background.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnLoad, &dec)) &&
+            SUCCEEDED(dec->GetFrame(0, &fr)) && SUCCEEDED(wf->CreateFormatConverter(&cv)) &&
             SUCCEEDED(cv->Initialize(fr.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) &&
-            SUCCEEDED(wic->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(cv.Get(), w, h, WICBitmapInterpolationModeFant)))
-            sc->CopyPixels(nullptr, w * 4, (UINT)bg.size(), bg.data());
+            SUCCEEDED(wf->CreateBitmapScaler(&sc)) && SUCCEEDED(sc->Initialize(cv.Get(), ow, oh, WICBitmapInterpolationModeFant)))
+            sc->CopyPixels(nullptr, ow * 4, (UINT)bg.size(), bg.data());
     }
-    static float toLin[256]; if (toLin[255] == 0) for (int i = 0; i < 256; i++) { float c = i / 255.f; toLin[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
-    std::vector<BYTE> out((size_t)w * h * 4);
-    auto enc = [](float c) { c = c < 0 ? 0 : c > 1 ? 1 : c; c = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f; return (BYTE)(c * 255 + 0.5f); };
-    for (UINT y = 0; y < h; y++) {
-        const uint16_t* row = (const uint16_t*)((const BYTE*)m.pData + y * m.RowPitch);
-        for (UINT x = 0; x < w; x++) {
-            float c[4]; for (int k = 0; k < 4; k++) c[k] = DirectX::PackedVector::XMConvertHalfToFloat(row[x * 4 + k]);
-            BYTE* b = &bg[((size_t)y * w + x) * 4]; BYTE* o = &out[((size_t)y * w + x) * 4];
+    static float toLin[256]; static BYTE encLut[4097]; static bool lut = false;
+    if (!lut) {
+        lut = true;
+        for (int i = 0; i < 256; i++) { float c = i / 255.f; toLin[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+        for (int i = 0; i <= 4096; i++) { float c = i / 4096.0f; c = c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f; encLut[i] = (BYTE)(c * 255 + 0.5f); }
+    }
+    static float halfLut[65536]; static bool hl = false;   // half float bits -> float, once
+    if (!hl) { hl = true; for (int i = 0; i < 65536; i++) halfLut[i] = DirectX::PackedVector::XMConvertHalfToFloat((uint16_t)i); }
+    auto enc = [&](float c) { c = c < 0 ? 0 : c > 1 ? 1 : c; return encLut[(int)(c * 4096 + 0.5f)]; };
+    const float ipw = 1.0f / pw, inv = 1.0f / (div * div);
+    std::vector<BYTE> out((size_t)ow * oh * 4);
+    for (UINT y = 0; y < oh; y++)
+        for (UINT x = 0; x < ow; x++) {
+            float c[4] = {0, 0, 0, 0};
+            for (int sy = 0; sy < div; sy++) {
+                const uint16_t* row = (const uint16_t*)((const BYTE*)m.pData + (size_t)(y * div + sy) * m.RowPitch);
+                for (int sx = 0; sx < div; sx++) for (int k = 0; k < 4; k++) c[k] += halfLut[row[(x * div + sx) * 4 + k]];
+            }
+            for (int k = 0; k < 4; k++) c[k] *= inv;
+            BYTE* b = &bg[((size_t)y * ow + x) * 4]; BYTE* o = &out[((size_t)y * ow + x) * 4];
             float a = std::min(1.0f, std::max(0.0f, c[3]));
-            o[2] = enc((c[0] + toLin[b[2]] * pw * (1 - a)) / pw); o[1] = enc((c[1] + toLin[b[1]] * pw * (1 - a)) / pw); o[0] = enc((c[2] + toLin[b[0]] * pw * (1 - a)) / pw); o[3] = 255;
+            o[2] = enc((c[0] + toLin[b[2]] * pw * (1 - a)) * ipw); o[1] = enc((c[1] + toLin[b[1]] * pw * (1 - a)) * ipw); o[0] = enc((c[2] + toLin[b[0]] * pw * (1 - a)) * ipw); o[3] = 255;
         }
-    }
     g_gpu.ctx->Unmap(st.Get(), 0);
+    if (bmp) {
+        // 32-bit top-down BMP: 14-byte file header + 40-byte info header, then the pixels as they are
+        BYTE hdr[54] = {'B', 'M'}; uint32_t fs = 54 + (uint32_t)out.size(), off = 54, ih = 40; int32_t bw = (int32_t)ow, bh = -(int32_t)oh; uint16_t pl = 1, bpp = 32;
+        memcpy(hdr + 2, &fs, 4); memcpy(hdr + 10, &off, 4); memcpy(hdr + 14, &ih, 4); memcpy(hdr + 18, &bw, 4); memcpy(hdr + 22, &bh, 4); memcpy(hdr + 26, &pl, 2); memcpy(hdr + 28, &bpp, 2);
+        FILE* f = nullptr; if (_wfopen_s(&f, path.c_str(), L"wb") || !f) return false;
+        fwrite(hdr, 1, 54, f); fwrite(out.data(), 1, out.size(), f); fclose(f);
+        return true;
+    }
     ComPtr<IWICStream> stream; ComPtr<IWICBitmapEncoder> e; ComPtr<IWICBitmapFrameEncode> f;
     bool ok = wic && SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
               SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &e)) && SUCCEEDED(e->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
-              SUCCEEDED(e->CreateNewFrame(&f, nullptr)) && SUCCEEDED(f->Initialize(nullptr)) && SUCCEEDED(f->SetSize(w, h));
-    if (ok) { WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA; f->SetPixelFormat(&fmt); ok = SUCCEEDED(f->WritePixels(h, w * 4, (UINT)out.size(), out.data())) && SUCCEEDED(f->Commit()) && SUCCEEDED(e->Commit()); }
+              SUCCEEDED(e->CreateNewFrame(&f, nullptr)) && SUCCEEDED(f->Initialize(nullptr)) && SUCCEEDED(f->SetSize(ow, oh));
+    if (ok) { WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA; f->SetPixelFormat(&fmt); ok = SUCCEEDED(f->WritePixels(oh, ow * 4, (UINT)out.size(), out.data())) && SUCCEEDED(f->Commit()) && SUCCEEDED(e->Commit()); }
     return ok;
 }
 

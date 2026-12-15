@@ -18,6 +18,12 @@ struct Params {
     float time = 0;
     float scan = 0;        // fine scanlines on the letters (terminal looks)
     float cx = 0.5f, cy = 0.5f;   // centre of the chromatic split (uv)
+    float streak = 0;      // anamorphic glow streaks along the bright parts, on hits (0..1)
+    float heat = 0;        // heat shimmer: the picture wobbles upward, for a build (0..1)
+    float tear = 0;        // horizontal scan tear, for a drop (0..1)
+    float trail = 0;       // afterglow of the bright parts (a half-resolution feedback buffer); 0 = off
+    float trailTau = 0.3f; // how long it lingers, seconds
+    float dt = 1.0f / 60;  // frame time, so the afterglow fades at the same speed at any frame rate
 };
 bool Prepare(ID3D11Texture2D* out);   // (re)creates the layers for this output; false = draw straight into `out`
 ID2D1Bitmap1* Front();

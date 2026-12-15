@@ -5,6 +5,7 @@
 // Every pose is a pure function of time, so motion blur is real: a moving word is drawn at several sub-frame
 // times and summed.
 #include "kinetic.h"
+#include <DirectXPackedVector.h>
 #include "kinetic_post.h"
 #include "lyric_events.h"
 #include "kinetic_style.h"
@@ -14,6 +15,7 @@
 #include <set>
 #include <ctime>
 #include <array>
+#include <future>
 
 namespace kinetic {
 namespace {
@@ -72,7 +74,7 @@ Pal PalFromHue(float h, float s, float h2) {
 
 // ---------------------------------------------------------------- the model
 enum Role { RHero, RSupport, RAdlib, RLabel };
-enum Enter { ERise, ESlam, ETrack, EDrop, EGlitch, EFade };
+enum Enter { ERise, ESlam, ETrack, EDrop, EGlitch, EFade, ESpin, EZoom, EWave };   // the style table only knows the first six; the last three are picked per line in Show()
 enum Exit { XDissolve, XSlide, XPush, XCut, XFall };
 enum Trans { TDrift, TPan, TPush, TCut, TWhip };
 enum Comp { CStack, CWall, CInline, CCrescendo, CVertical, CWhisper, CStream, CCount };
@@ -83,7 +85,7 @@ struct Item {
     std::wstring text;
     Face face = Face::Heavy;
     float fs = 100, x = 0, y = 0, rot = 0;   // block space: centre of the 100 px line box, size, rotation
-    int role = RSupport, slot = 0;            // slot: 0 paper, 1 accent a, 2 accent b
+    int role = RSupport, slot = 0;            // slot: 0 paper, 1 accent a, 2 accent b, 3 paper tinted with a, 4 paper tinted with b
     bool outline = false;
     float z = 1;                              // depth: > 1 is nearer the camera (moves more)
     double t = 0, tEnd = 0, appear = 0;       // sung, next word, starts entering
@@ -96,6 +98,7 @@ struct Item {
     // carried: the same word was the previous line's hero; it travels from there instead of re-entering
     bool carried = false; float cx0 = 0, cy0 = 0, ck0 = 1, cr0 = 0; double c0 = 0, c1 = 0; Glyphs cg;
     bool soonDone = false;                    // HeroSoon was sent (or the chance passed)
+    bool grad = false;                        // big hero in a loud line: its letters run from one accent to the other
 };
 struct LineC {
     std::vector<Item> items;
@@ -103,7 +106,7 @@ struct LineC {
     float wx = 0, wy = 0, wr = 0;               // world placement
     double start = 0, sungEnd = 0, next = 0, enterAt = 0;
     double retireAt = 1e18; int exit = XDissolve; float exitDur = 0.3f, exitSpread = 0.06f;
-    int comp = CStack, kind = 0, index = -1, sec = 0;
+    int comp = CStack, kind = 0, index = -1, sec = 0, num = 1;   // num: how often this section has come (chorus 2 = second chorus)
     bool isBreak = false, isTitle = false, chorus = false, drop = false;
     std::wstring marquee;                       // giant title crossing the back layer during breaks
 };
@@ -143,9 +146,12 @@ struct State {
     float sw = 1, sh = 1; bool est = false; float energy = 0.5f; double dropEvAt = -1e9;
     // song identity
     kstyle::Art artP; kstyle::Audio audio; kstyle::Decision dec; bool decided = false, lyricsSeen = false; int lastForced = -1; float lastVariety = -1;
-    int lastComp = -1, lastComp2 = -1, maxChorus = 1;
+    int lastComp = -1, lastComp2 = -1, maxChorus = 1, lastEn = -1;
+    uint32_t idHash = 0;                            // artist + title, for a stable colour when the cover has none
     Lyrics demoDeliver; double demoDeliverAt = 0;   // test aid: staged lyric delivery in demo runs
     double lastPos = -1e9, lastPosAt = 0;           // song position last frame, to notice seeks
+    double lyricUntil = 0;                          // when a sung line last had something left to sing (the lyric-free visuals wait 2 s after it)
+    int leadBar = -1, leadTarget = 0;               // the bar the accent rotation last looked at, and the accent that leads since
 } S;
 
 LyricSettings g_set;
@@ -158,7 +164,22 @@ std::vector<double> g_wt, g_wEnd;
 kstyle::Style g_style;
 const kstyle::Style& St() { return g_style; }
 
-C3 Slot(int s) { return s == 1 ? S.pal.a : s == 2 ? S.pal.b : S.pal.paper; }
+float g_swap = 0;   // a and b trade places for a moment on a drop (0..1, set once per frame)
+float g_pr = 0;     // this frame's beat pulse times the beat setting, 0..1: the colour lean and the flash (set once per frame)
+float g_lead = 0;   // which accent leads, 0 = a, 1 = b: flips on bar boundaries (eased over ~0.15 s), never mid-bar
+// The beat grid frozen for this frame (from MusicState): every beat effect is a pure function of time on it, so motion
+// blur samples agree, any frame rate gives the same motion and nothing drifts.
+struct Grid { bool on = false, bars = false; double prev = 0, period = 0.5; int idx = 0; } g_grid;   // prev = the beat that just passed; idx = number of the beat after it
+float g_hard = 0.5f, g_amp = 1;   // how hard the song hits (energy, mood, tempo) and the beat amplitude that follows from it and the style
+float g_build = 0, g_calm = 0;    // a build-up / a breakdown, eased, already times the beat setting
+float g_spread = 0;               // tracking of the whole block: tight in a build, wide in a breakdown, released on a drop
+float g_idle = 0;                 // how much the lyric-free visuals show (0..1)
+bool Restrained() { return St().pal == kstyle::PalMono || St().pal == kstyle::PalRed; }   // deliberately few colours: no extra colour play
+C3 Slot(int s) {
+    float sw = g_swap + g_lead - 2 * g_swap * g_lead;   // the drop's swap and the bar rotation, as an exclusive or
+    C3 a = sw > 0 ? Mix(S.pal.a, S.pal.b, sw) : S.pal.a, b = sw > 0 ? Mix(S.pal.b, S.pal.a, sw) : S.pal.b;
+    switch (s) { case 1: return a; case 2: return b; case 3: return Mix(S.pal.paper, a, 0.35f); case 4: return Mix(S.pal.paper, b, 0.35f); default: return S.pal.paper; }
+}
 D2D1_COLOR_F Col(C3 c, float k, float a = 1) { return {c.r * k, c.g * k, c.b * k, a}; }
 
 // ---------------------------------------------------------------- typesetting
@@ -407,6 +428,26 @@ float Punch(double t) {
     for (auto& k : S.kicks) { float u = (float)(t - k.t); if (u < 0 || u > 1) continue; p += k.s * (u < 0.025f ? u / 0.025f : std::exp(-(u - 0.025f) * 7.5f)); }
     return p;
 }
+bool g_freeze = false; double g_freezeT = 0;   // while drawing, the beat is read at the frame time for every motion blur sample: the hit's jump must not smear a word into two
+float SHit(int i) { return g_grid.bars ? ((i & 3) == 0 ? 1.0f : 0.45f) : 0.7f; }   // the bar's first beat hits clearly harder
+// The predicted beat pulse at time t: a wind-up (negative) over the last 15 % of the beat, the hit exactly on the beat
+// (instant), then a fast decay. calm = false ignores the breakdown (the lyric-free visuals want the beat there too).
+float GridBeat(double t, bool calm = true) {
+    if (!g_grid.on) return 0;
+    if (g_freeze) t = g_freezeT;
+    double ph = (t - g_grid.prev) / g_grid.period, n = std::floor(ph); float f = (float)(ph - n); int i = g_grid.idx + (int)n;
+    float tau = std::clamp((float)g_grid.period * 0.22f, 0.06f, 0.12f);
+    float hit = SHit(i - 1) * std::exp(-f * (float)g_grid.period / tau);
+    float wind = Smooth(0.85f, 1.0f, f);
+    float rk = std::min(1.0f, g_set.react * 1.6f);
+    return (hit - 0.4f * SHit(i) * wind * (1 + 0.6f * g_build)) * g_amp * rk * (calm ? 1 - 0.9f * g_calm : 1.0f);
+}
+// beat pulse for words and accents: the grid's when there is one (plus the hero slams' own kicks), else the kicks as they come
+float BeatAt(double t) {
+    float rk = std::min(1.0f, g_set.react * 1.6f);
+    if (g_freeze) t = g_freezeT;
+    return g_grid.on ? GridBeat(t) + Punch(t) * 0.5f * rk : Clamp01(Punch(t) * rk);
+}
 // world -> screen at time t for depth z (z > 1 nearer). sx/sy: shake etc.
 Mat View(double t, float z) {
     Cam c = CamBase(t);
@@ -416,7 +457,10 @@ Mat View(double t, float z) {
     float dy = (std::cos(tt * 0.11f) * H * 0.006f) * amt;
     float rot = c.rot + 0.35f * std::sin(tt * 0.067f) * amt;
     float punchK = St().cam == kstyle::CamPunch ? 1.7f : St().cam == kstyle::CamLocked ? 0.4f : 1.0f;
-    float zoom = c.zoom * (1 + 0.006f * std::sin(tt * 0.19f) * amt) * (1 + 0.016f * Punch(t) * g_set.react * 1.6f * punchK);
+    float rkc = std::min(1.0f, g_set.react * 1.6f), bk = std::min(1.3f, 0.5f + 0.5f * St().camAmt);
+    dx *= 1 + 1.2f * g_calm;   // a breakdown drifts slowly and wide
+    float zoom = c.zoom * (1 + 0.006f * std::sin(tt * 0.19f) * amt) * (1 + 0.016f * Punch(t) * g_set.react * 1.6f * punchK + 0.011f * GridBeat(t) * punchK);   // a push on the beat, harder on the bar's first
+    zoom *= 1 + 0.05f * std::pow(g_build, 1.6f) * bk;   // a build creeps in
     if (St().cam == kstyle::CamHandheld) {
         // a hand-held operator: a few incommensurate slow wobbles, small enough to stay readable
         dx += (std::sin(tt * 1.13f) * 0.6f + std::sin(tt * 2.31f + 1.7f) * 0.3f + std::sin(tt * 3.7f + 0.4f) * 0.1f) * W * 0.0035f * amt;
@@ -425,6 +469,9 @@ Mat View(double t, float z) {
     }
     float du = (float)(t - S.dropAt), shake = du >= 0 && du < 1.5f ? std::exp(-du * 3.2f) * g_set.react * amt : 0;
     float shx = shake * std::sin(tt * 53) * W * 0.006f, shy = shake * std::cos(tt * 47) * H * 0.006f;
+    if (du >= 0 && du < 1.2f) zoom *= 1 + 0.075f * std::exp(-du * 5.5f) * rkc * bk;   // the drop's push, released as it settles
+    float bsh = g_build * g_build * std::min(amt, 1.0f);   // a fine shake that rises with the build (fast, so it reads as tension, not drift)
+    shx += bsh * std::sin(tt * 61) * W * 0.0022f; shy += bsh * std::cos(tt * 57) * H * 0.0022f;
     zoom *= z;
     return Mat::Translation(-c.x, -c.y) * Mat::Rotation(rot) * Mat::Scale(zoom, zoom) *
            Mat::Translation(S.sceneX + W / 2 + dx + shx, S.sceneY + H / 2 + dy + shy);
@@ -453,6 +500,15 @@ LP EnterP(const Item& it, int li, float lx, double t) {
         if (u < 0) p.op = 0;
         else if (u < 0.3f) { int st = (int)(u / 0.045f); float h = Hash1((uint32_t)(it.word * 131 + li * 17 + st * 7919)); p.dx = (h - 0.5f) * 80 * (1 - u / 0.3f); p.dy = (Hash1((uint32_t)(h * 1e6f)) - 0.5f) * 24; p.op = h > 0.25f ? 1.0f : 0.2f; }
     } break;
+    case ESpin: case EZoom: {
+        // both pivot on the word's centre (the local origin is its left baseline), so it turns / grows in place
+        float cx = (it.g.ink.left + it.g.ink.right) / 2, cy = (it.g.ink.top + it.g.ink.bottom) / 2, a = 0;
+        if (it.enter == ESpin) { float s = Spring(u0, 14 * St().spring, 0.55f); p.s = 0.6f + 0.4f * s; a = -25 * (1 - s); p.op = Smooth(0, 0.1f, u0); }
+        else { float e = EaseOutExpo(u0 / 0.5f); p.s = 1 + 1.2f * (1 - e); p.op = Smooth(0, 0.16f, u0); }
+        p.rot = a; float r = a * kPi / 180, c = std::cos(r), sn = std::sin(r);
+        p.dx = cx - p.s * (cx * c - cy * sn); p.dy = cy - p.s * (cx * sn + cy * c);   // Scale*Rotation about the origin, then moved back so the centre stays put
+    } break;
+    case EWave: { float u = u0 - std::max(0, li) * 0.045f; float s = Spring(u, 16 * St().spring, 0.5f); p.dy = (1 - s) * 62; p.op = Smooth(0, 0.1f, u); } break;   // letters rise one after another
     default: { p.op = Smooth(0, 0.6f, u0); p.s = 1 + 0.06f * (1 - EaseOutExpo(u0 / 1.2f)); } break;
     }
     return p;
@@ -516,25 +572,46 @@ LP ExitP(const LineC& L, const Item& it, int li, double t) {
 }
 bool LetterMode(const LineC& L, const Item& it, double t) {
     if (it.lg.size() < 2) return false;
-    bool en = (it.enter == ERise || it.enter == EDrop || it.enter == ETrack || it.enter == EGlitch) && t - it.appear < (it.enter == ETrack ? 1.6 : 0.9);
+    bool en = (it.enter == ERise || it.enter == EDrop || it.enter == ETrack || it.enter == EGlitch || it.enter == EWave) && t - it.appear < (it.enter == ETrack ? 1.6 : it.enter == EWave ? 1.5 : 0.9);
     bool ex = t >= L.retireAt && (L.exit == XDissolve || L.exit == XFall);
     if (it.carried && t < it.c1) return false;
     bool typing = St().sweep == kstyle::SwType && t >= it.t && t < it.t + 1.2 && !it.carried;
-    return en || ex || typing;
+    // a gradient hero is drawn letter by letter once its entrance, pop and fx are over (so the per-letter pivots agree with the whole word's)
+    bool grad = it.grad && !it.carried && it.fx == 0 && t - it.t > 0.7 && t - it.appear > 0.9;
+    return en || ex || typing || grad;
 }
 Mat LineM(const LineC& L, double t) {
     Mat m = Mat::Identity();
     if (L.exit == XPush && t > L.retireAt) { float e = Clamp01((float)(t - L.retireAt) / L.exitDur), s = 1 + 0.55f * e * e; m = Mat::Scale(s, s); }
     return m * Mat::Rotation(L.wr) * Mat::Translation(L.wx, L.wy);
 }
+// how much a word swells with the beat (1 = not at all): heroes most, ad-libs least; titles and breaks pulse harder;
+// a build makes every hit bigger
+float BeatScale(const LineC& L, const Item& it, double t) {
+    float amp = it.role == RHero ? 0.075f : it.role == RAdlib ? 0.025f : 0.045f;
+    if (L.isBreak || L.isTitle) amp *= 1.8f;
+    return 1 + amp * (1 + 0.8f * g_build) * BeatAt(t);
+}
 // glyph (whole word if li < 0) -> screen
 Mat GlyphM(const LineC& L, const Item& it, int li, double t, float& op, float layerScale = 1) {
     float lx = li >= 0 ? it.g.letters[li].x : 0;
-    LP p = EnterP(it, li, lx, t); Add(p, ExitP(L, it, li, t)); Add(p, WordP(it, t));
+    LP p = EnterP(it, li, lx, t); Add(p, ExitP(L, it, li, t)); LP wp = WordP(it, t); Add(p, wp);
+    // the beat: lit words of the live line wind up, hit on the beat and settle (titles and breaks pulse harder)
+    bool live = L.retireAt > 1e17 && it.role != RLabel;
+    float bs = live && t >= it.t ? BeatScale(L, it, t) : 1;
+    p.s *= bs;
     float k = it.fs / 100;
+    // tracking: the block breathes apart or together as a whole, and the letters of a big word with it
+    float sdx = 0, sdy = 0;
+    if (live && g_spread != 0) {
+        float cxw = (it.g.ink.left + it.g.ink.right) / 2 * k, cyw = (it.g.ink.top + it.g.ink.bottom) / 2 * k;
+        sdx = (it.x + cxw - (L.bx0 + L.bx1) / 2) * g_spread; sdy = (it.y + cyw - (L.by0 + L.by1) / 2) * g_spread * 0.5f;
+    }
+    if (li >= 0) lx = lx * (1 + g_spread * 0.35f * (live ? 1.0f : 0.0f)) + lx * (wp.s * wp.sx * bs - 1);   // letters keep their place in a word that scales
     if (it.carried && t < it.c1) {
         // travel from where the word sat in the previous line to its place in this one
         LP q = ExitP(L, it, li, t); Add(q, WordP(it, t)); op = q.op;
+        if (L.retireAt > 1e17 && it.role != RLabel) q.s *= BeatScale(L, it, t);
         float e = EaseInOut((float)((t - it.c0) / (it.c1 - it.c0)));
         D2D1_POINT_2F np = LineM(L, t).TransformPoint({it.x, it.y});
         float kk = Lerp(it.ck0, k, e), rr = Lerp(it.cr0, it.rot + L.wr, e);
@@ -543,7 +620,7 @@ Mat GlyphM(const LineC& L, const Item& it, int li, double t, float& op, float la
     }
     op = p.op;
     return Mat::Scale(p.s * p.sx, p.s * p.sy) * Mat::Rotation(p.rot) * Mat::Translation(lx + p.dx, p.dy) *
-           Mat::Scale(k, k) * Mat::Rotation(it.rot) * Mat::Translation(it.x, it.y) * LineM(L, t) * View(t, it.z) *
+           Mat::Scale(k, k) * Mat::Rotation(it.rot) * Mat::Translation(it.x, it.y) * Mat::Translation(sdx, sdy) * LineM(L, t) * View(t, it.z) *
            Mat::Scale(layerScale, layerScale);
 }
 
@@ -557,9 +634,9 @@ void Geo(const Glyphs& g, const Mat& m, ID2D1Brush* br, bool outline, float stro
 }
 ID2D1Brush* Solid(D2D1_COLOR_F c) { return g_text.Brush(c.r, c.g, c.b, c.a); }
 
-struct Light { float lit = 0, flash = 0; D2D1_COLOR_F on, unlit, edge; bool unlitOutline = false; };
+struct Light { float lit = 0, flash = 0; D2D1_COLOR_F on, unlit, edge, ga, gb; bool unlitOutline = false; };   // ga, gb: the two ends of a letter gradient
 Light LightOf(const LineC& L, const Item& it, double t) {
-    Light l;
+    Light l; float flick = 0;
     float sweep = (float)std::clamp((it.tEnd - it.t) * 0.85, 0.12, 0.9);
     if (it.role == RLabel) { l.lit = 1; l.on = Col(S.pal.paper, 0.85f * g_pw, 1); return l; }
     switch (St().sweep) {
@@ -577,10 +654,21 @@ Light LightOf(const LineC& L, const Item& it, double t) {
     l.flash = t >= it.t && !L.isBreak ? std::exp(-(float)(t - it.t) * 5.5f) : 0;
     float lvl = it.role == RHero ? 1.35f : it.role == RAdlib ? 0.9f : 1.0f;
     if (t > L.sungEnd + 0.8) lvl *= Lerp(1, 0.78f, Clamp01((float)(t - L.sungEnd - 0.8) / 1.5f));
+    lvl *= 1 - 0.22f * g_calm;   // a breakdown is dimmer
     float boost = g_set.hdrBoost * St().hot;
     float hot = 1 + l.flash * (it.role == RHero ? 0.9f : 0.3f) * boost;
-    C3 base = Mix(Slot(it.slot), C3{1, 1, 1}, l.flash * (it.role == RHero ? 0.3f : 0.1f));
+    bool live = L.retireAt > 1e17 && l.lit > 0;
+    // a build flickers words toward the hot colour (the leading accent, white-hot), more of them the closer the drop
+    if (g_build > 0.12f && live && Hash1((uint32_t)(it.word * 977 + (int)(t * 16) * 131 + 5)) < 0.7f * g_build * g_build + 0.04f) { flick = 0.8f; hot *= 1 + 0.35f * g_build; }
+    // a hit leans the live words toward the other accent for a moment; the flash whitens them
+    auto tint = [&](C3 c) {
+        if (g_pr > 0 && live && !Restrained()) c = Mix(c, Slot(it.slot == 2 ? 1 : 2), 0.55f * std::min(1.0f, g_pr));
+        if (flick > 0) c = Mix(c, Mix(Slot(1), C3{1, 1, 1}, 0.45f), flick);
+        return Mix(c, C3{1, 1, 1}, l.flash * (it.role == RHero ? 0.3f : 0.1f));
+    };
+    C3 base = tint(Slot(it.slot));
     l.on = Col(base, lvl * hot * g_pw, 1);
+    if (it.grad) { l.ga = Col(tint(Slot(it.slot == 2 ? 2 : 1)), lvl * hot * g_pw, 1); l.gb = Col(tint(Slot(it.slot == 2 ? 1 : 2)), lvl * hot * g_pw, 1); }
     l.edge = Col(Mix(C3{1, 1, 1}, S.pal.b, 0.2f), (1.0f + 0.6f * boost) * g_pw, 1);
     l.unlitOutline = it.outline || (St().outlineUnlit && it.role == RHero);
     l.unlit = l.unlitOutline ? Col(S.pal.paper, 0.85f * g_pw, 0.42f) : Col(S.pal.paper, 0.6f * g_pw, 0.2f);
@@ -626,7 +714,11 @@ void DrawGlyphs(const LineC& L, const Item& it, double t, bool letters, float op
             continue;
         }
         if ((it.early || (it.role == RHero && t >= it.t)) && l.lit < 1) { D2D1_COLOR_F u = l.unlit; u.a *= op; Geo(g, m, Solid(u), l.unlitOutline, 0.016f); }
-        if (l.lit >= 1 || (l.lit > 0 && !sweep)) { D2D1_COLOR_F c = l.on; c.a *= op; Geo(g, m, Solid(c), it.outline, stroke); }
+        if (l.lit >= 1 || (l.lit > 0 && !sweep)) {
+            D2D1_COLOR_F c = l.on;
+            if (letters && it.grad && n > 1) { float u = (float)i / (n - 1); c = {Lerp(l.ga.r, l.gb.r, u), Lerp(l.ga.g, l.gb.g, u), Lerp(l.ga.b, l.gb.b, u), 1}; }   // one solid colour per letter, no gradient brush
+            c.a *= op; Geo(g, m, Solid(c), it.outline, stroke);
+        }
         else if (l.lit > 0) {
             float lx = letters ? it.g.letters[i].x : 0;
             LP p = EnterP(it, li, lx, t);
@@ -744,6 +836,77 @@ void DrawRings(double t) {
         // scale about the word's own centre
         Mat m = Mat::Scale(s, s) * r.world * View(t, 1);
         Geo(r.g, m, Solid(Col(Slot(r.slot), 1.6f * g_pw, 0.45f * (1 - k) * (1 - k))), true, 0.01f);
+    }
+}
+
+// The drop's release: a shockwave ring (a second, weaker one behind it) and a streak of light through the middle,
+// behind the type so nothing under them gets unreadable.
+void DrawShock(double t) {
+    float du = (float)(t - S.dropAt); if (du < 0 || du > 1.2f) return;
+    float rk = std::min(1.0f, g_set.react * 1.6f) * (0.6f + 0.4f * g_hard); if (rk < 0.02f) return;
+    auto* ctx = Ctx(); ctx->SetTransform(Mat::Translation(S.sceneX + W / 2, S.sceneY + H / 2));
+    float diag = std::hypot(W, H) * 0.5f;
+    for (int r = 0; r < 2; r++) {
+        float k = (du - r * 0.1f) / 1.0f; if (k <= 0 || k >= 1) continue;
+        float R = diag * 1.05f * EaseOutExpo(k), a = std::pow(1 - k, 1.6f) * (r ? 0.45f : 0.8f) * rk, th = Lerp(H * 0.03f, 2.0f, EaseOutExpo(k));
+        ctx->DrawEllipse(D2D1::Ellipse({0, 0}, R, R), Solid(Col(Mix(Slot(r ? 2 : 1), C3{1, 1, 1}, 0.35f), 2.0f * g_pw, a)), th);
+    }
+    float sk = std::exp(-du * 7) * rk;
+    if (sk > 0.02f) ctx->FillRectangle({-W / 2, -1.0f, W / 2, 1.0f}, Solid(Col(C3{1, 1, 1}, 1.6f * g_pw, sk * 0.6f)));
+}
+
+// Something to look at while nobody sings (intros, instrumental parts, songs without lyrics), all on the beat grid:
+// rings that open on every bar's first beat, hairlines that flash, a row of dots (the beat in the bar) over a row of pips
+// (the bar in the phrase), converging rings in a build and a burst on a drop. g_idle fades it out before a line is due.
+void DrawIdle(double t) {
+    float a = g_idle; if (a < 0.01f) return;
+    auto* ctx = Ctx(); Mat base = Mat::Translation(S.sceneX + W / 2, S.sceneY + H / 2);
+    float amp = a * (0.35f + 0.85f * g_hard), R0 = H * 0.46f;
+    C3 ca = Slot(1), cb = Slot(2);
+    auto ring = [&](float r, float th, C3 c, float al, float k) { if (al < 0.01f) return; ctx->SetTransform(base); ctx->DrawEllipse(D2D1::Ellipse({0, 0}, r, r), Solid(Col(c, k * g_pw, al)), th); };
+    if (!g_grid.on) {
+        // no beat grid: two slowly breathing rings, nudged by the kicks
+        float br = 0.5f + 0.5f * std::sin((float)t * 0.9f), pk = std::min(1.0f, Punch(t));
+        ring(R0 * (0.55f + 0.1f * br + 0.06f * pk), 2.0f, ca, 0.22f * amp * (1 + pk), 1.3f);
+        ring(R0 * (0.8f + 0.08f * (1 - br)), 1.5f, cb, 0.12f * amp, 1.2f);
+        return;
+    }
+    double ph = (t - g_grid.prev) / g_grid.period, n = std::floor(ph); float f = (float)(ph - n);
+    int last = g_grid.idx + (int)n - 1, inBar = last & 3, bar = (last >> 2) & 7;
+    float pos = (g_grid.bars ? inBar : 0) + f, step = g_grid.bars ? 4.0f : 1.0f, life = g_grid.bars ? 7.0f : 3.0f;
+    float v = std::max(0.0f, GridBeat(t, false)) / std::max(0.4f, g_amp);
+    for (int m = 0; m < 3; m++) {
+        float age = pos + m * step, k = age / life; if (k >= 1) break;
+        ring(R0 * (0.12f + 0.88f * EaseOutExpo(k)), Lerp(5.0f, 1.5f, k) * (0.6f + 0.4f * SHit(last)), m & 1 ? cb : ca, std::pow(1 - k, 1.5f) * 0.55f * amp, 1.4f);
+    }
+    // a build: rings close in on the middle once a beat, brighter and whiter as the drop nears
+    if (g_build > 0.05f)
+        for (int m = 0; m < 2; m++) {
+            float u = f + m * 0.5f; u -= std::floor(u);
+            ring(R0 * (1.05f - 0.95f * u * u), 1.5f + 2.0f * g_build, Mix(cb, C3{1, 1, 1}, g_build * 0.6f), g_build * amp * 0.55f * Smooth(0, 0.15f, u), 1.5f);
+        }
+    // a drop: a ring of short rays bursts outward
+    float du = (float)(t - S.dropAt);
+    if (du >= 0 && du < 0.9f) {
+        float k = du / 0.9f;
+        for (int j = 0; j < 16; j++) {
+            float r0 = R0 * (0.15f + 1.1f * EaseOutExpo(k)), len = R0 * 0.28f * (1 - k);
+            ctx->SetTransform(Mat::Rotation(j * 22.5f + 11) * base);
+            ctx->FillRectangle({r0, -2.0f, r0 + len, 2.0f}, Solid(Col(j & 1 ? cb : ca, 1.8f * g_pw, std::pow(1 - k, 1.2f) * amp)));
+        }
+    }
+    // hairlines above and below that open on the beat
+    float ll = W * (0.12f + 0.22f * v);
+    for (int sgn = -1; sgn <= 1; sgn += 2) { ctx->SetTransform(base); float y = sgn * H * 0.31f; ctx->FillRectangle({-ll, y - 1, ll, y + 1}, Solid(Col(ca, 1.6f * g_pw, (0.16f + 0.5f * v) * amp))); }
+    // the beat in the bar (dots) and the bar in the phrase (pips)
+    ctx->SetTransform(base);
+    for (int i = 0; i < 4; i++) {
+        float on = i == inBar ? 1.0f : i < inBar ? 0.5f : 0.0f, r = H * 0.0055f * (1 + (i == inBar ? 0.9f * v + 0.2f : 0.0f));
+        ctx->FillEllipse(D2D1::Ellipse({(i - 1.5f) * H * 0.04f, H * 0.37f}, r, r), Solid(Col(i == 0 ? cb : ca, (0.8f + 0.9f * on) * g_pw, (0.14f + 0.5f * on + 0.3f * (i == inBar ? Clamp01(v) : 0.0f)) * a)));
+    }
+    for (int i = 0; i < 8; i++) {
+        float r = H * 0.0025f;
+        ctx->FillEllipse(D2D1::Ellipse({(i - 3.5f) * H * 0.026f, H * 0.40f}, r, r), Solid(Col(ca, 1.2f * g_pw, (i <= bar ? 0.45f : 0.12f) * a)));
     }
 }
 
@@ -866,7 +1029,7 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     BlockBounds(tis, x0, y0, x1, y1);
 
     if (kind == 0) { S.lastComp2 = S.lastComp; S.lastComp = comp; }
-    LineC c; c.comp = comp; c.kind = kind; c.index = index; c.chorus = k == KChorus; c.drop = dropLine; c.sec = k;
+    LineC c; c.comp = comp; c.kind = kind; c.index = index; c.chorus = k == KChorus; c.drop = dropLine; c.sec = k; c.num = L ? std::max(1, L->sec.num) : 1;
     c.isBreak = kind == 1; c.isTitle = kind == 2;
     c.start = t0; c.next = nextL ? t0 + (nextL->t - (L ? L->t : 0)) : 0;
     c.bx0 = x0; c.by0 = y0; c.bx1 = x1; c.by1 = y1;
@@ -875,6 +1038,43 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     std::sort(ord.begin(), ord.end(), [&](int a, int b) { return tis[a].id < tis[b].id; });
     for (size_t i = 0; i < ord.size(); i++) c.items.push_back(MakeItem(tis[ord[i]], (int)i, (int)ord.size()));
     c.sungEnd = 0; for (auto& it : c.items) c.sungEnd = std::max(c.sungEnd, it.t);
+    // more colour than one hero in a field of white: a second emphasised word (the longest one that is not a small word)
+    // takes the other hue, and the remaining supporting words are paper tinted toward a or b in choruses and on every
+    // other line, so a block of text is never uniformly white
+    // How much colour the line gets follows the music: a loud part colours whole lines (both accents and the tinted paper, a
+    // white word kept for contrast, the hero's letters running from one accent to the other), a quiet one stays mostly
+    // white with the one accent. Hashes, not RR(): the rest of the line's randomness stays as it was.
+    float loud = Clamp01(S.energy * 0.55f + S.mood * 0.45f + (k == KChorus ? 0.2f : k == KPre ? 0.08f : k == KBridge ? -0.12f : 0.0f) + 0.15f * g_build);
+    const bool quiet = loud < 0.36f - 0.1f * g_set.variety, colourful = loud > 0.72f - 0.25f * g_set.variety;
+    if (kind == 0 && !Restrained() && !est) {
+        int second = -1, heroSlot = 1; size_t bestLen = 0, real = 0;
+        for (size_t i = 0; i < c.items.size(); i++) {
+            const Item& it = c.items[i]; real++;
+            if (it.role == RHero) heroSlot = it.slot;
+            else if (it.role == RSupport && it.slot == 0 && !lyrics::IsSmallWord(it.text) && it.text.size() > bestLen) { bestLen = it.text.size(); second = (int)i; }
+        }
+        if (second >= 0 && real >= 3 && !quiet) c.items[second].slot = heroSlot == 2 ? 1 : 2;
+        int n = 0;
+        for (size_t i = 0; i < c.items.size() && !quiet; i++) {
+            Item& it = c.items[i];
+            if (it.role != RSupport || it.slot != 0) continue;
+            if (k == KChorus) it.slot = 3 + (n++ & 1);
+            else if (index & 1) it.slot = 3 + ((index >> 1) & 1);
+        }
+        if (colourful) {
+            static const int pat[4] = {2, 1, 2, 4};
+            int q = 0, keep = -1; size_t keepLen = 0;
+            for (size_t i = 0; i < c.items.size(); i++) { const Item& it = c.items[i]; if (it.role == RSupport && !lyrics::IsSmallWord(it.text) && it.text.size() >= keepLen) { keepLen = it.text.size(); keep = (int)i; } }
+            for (size_t i = 0; i < c.items.size(); i++) {
+                Item& it = c.items[i];
+                if (it.role != RSupport) continue;
+                if ((int)i == keep && real >= 4) it.slot = 0;   // contrast
+                else if (lyrics::IsSmallWord(it.text)) it.slot = 3 + ((q++ + index) & 1);
+                else it.slot = pat[(q++ + index + (int)(Hash1((uint32_t)index * 31 + 7) * 4)) & 3];
+            }
+        }
+        for (auto& it : c.items) if (it.role == RHero && colourful && it.lg.size() >= 4 && !it.outline) it.grad = true;
+    }
 
     // --- camera: how do we get to this line?
     float camAmt = g_set.camera * 2 * St().camAmt;
@@ -959,6 +1159,19 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     c.enterAt = now + (exit == XDissolve || exit == XFall ? exDur * 0.7 : exit == XPush ? 0.12 : 0.05);
     if (exit == XCut) c.enterAt = exAt;
     if (exit == XSlide) c.enterAt = now + mdur * 0.55;   // new words arrive as the camera settles, not at full speed
+    // a spin-in, a zoom or a letter wave for the whole line: more often the more energy and variety there are, never on
+    // calm styles (their entrances are all fades), and the same one rarely twice running (and a plain line after a
+    // plain line is more likely to switch)
+    int lineEn = -1;
+    if (kind == 0 && !fast && !est && g_set.themeSet != 2 && St().enterVerse != EFade && St().enterSupport != EFade) {
+        float pNew = std::clamp((0.1f + 0.6f * S.energy) * (0.35f + 1.3f * g_set.variety) * (S.lastEn < ESpin ? 1.5f : 1.0f), 0.0f, 0.85f);
+        if (RR() < pNew) {
+            float w[3] = {1, 1, 1}; if (S.lastEn >= ESpin) w[S.lastEn - ESpin] = 0.08f;
+            float r = RR() * (w[0] + w[1] + w[2]); lineEn = ESpin;
+            for (int q = 0; q < 3; q++) { lineEn = ESpin + q; if ((r -= w[q]) <= 0) break; }
+        }
+    }
+    S.lastEn = lineEn >= 0 ? lineEn : ERise;
     for (auto& it : c.items) {
         bool hero = it.role == RHero;
         int en = ERise; bool early = false;
@@ -973,12 +1186,13 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
         }
         else { en = St().enterBridge; early = false; }
         if (fast) { en = ERise; early = true; }
+        if (lineEn >= 0 && !kind && !fast && (en == ERise || en == EDrop)) en = lineEn;
         if (g_set.themeSet == 1 && !hero && k != KBridge) en = EDrop;
         if (g_set.themeSet == 2 && (en == ESlam || en == EGlitch || en == EDrop)) en = hero ? EFade : ERise;
         if (g_set.themeSet == 3 && en != ETrack) en = EDrop;
         if (est) { en = hero ? EFade : ERise; early = true; }
         it.enter = en; it.early = early;
-        it.appear = early ? c.enterAt + it.order * (k == KChorus ? 0.18 : 0.3) : it.t - (en == ESlam ? 0.0 : 0.08);
+        it.appear = early ? c.enterAt + it.order * (k == KChorus ? 0.18 : 0.3) : it.t - (en == ESlam || en >= ESpin ? 0.0 : 0.08);
         if (kind) it.t = it.appear + 0.2;
         if (est) { it.t = it.appear + 0.25; it.tEnd = it.t + 0.2; }   // the whole line lights as it arrives, no karaoke
         if (it.carried) { it.early = true; it.appear = now - 5; it.enter = EFade; }
@@ -1039,40 +1253,120 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
 }
 
 // ---------------------------------------------------------------- album art, palette, background
+// Covers come as 8-bit sRGB; the lyric layer is linear scRGB where paper white is about 6 on HDR screens. Drawing
+// the bytes as they are (and scaling with opacity) blew covers out. Convert once: sRGB -> linear, times paper
+// white, as FP16, so the cover sits at the same white as the rest of the desktop.
+std::vector<uint16_t> ArtHalf(const BYTE* pbgra, UINT w, UINT h, UINT stride, float white) {
+    static const std::array<float, 256> lut = [] { std::array<float, 256> l{}; for (int i = 0; i < 256; i++) { float c = i / 255.0f; l[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); } return l; }();
+    std::vector<uint16_t> px((size_t)w * h * 4);
+    white = std::max(white, 1.0f);
+    for (UINT y = 0; y < h; y++)
+        for (UINT x = 0; x < w; x++) {
+            const BYTE* s = pbgra + (size_t)y * stride + x * 4;
+            float a = s[3] / 255.0f;
+            auto lin = [&](BYTE v) { if (a <= 0) return 0.0f; int st = std::min(255, (int)std::lround(v / a)); return lut[st] * a * white; };
+            uint16_t* d = &px[((size_t)y * w + x) * 4];
+            d[0] = DirectX::PackedVector::XMConvertFloatToHalf(lin(s[2]));
+            d[1] = DirectX::PackedVector::XMConvertFloatToHalf(lin(s[1]));
+            d[2] = DirectX::PackedVector::XMConvertFloatToHalf(lin(s[0]));
+            d[3] = DirectX::PackedVector::XMConvertFloatToHalf(a);
+        }
+    return px;
+}
+
+ComPtr<ID2D1Bitmap1> HalfBitmap(const std::vector<uint16_t>& px, UINT w, UINT h) {
+    ComPtr<ID2D1Bitmap1> bmp;
+    if (w && h) g_text.Ctx()->CreateBitmap(D2D1::SizeU(w, h), px.data(), w * 8,
+        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED)), &bmp);
+    return bmp;
+}
+
+ComPtr<ID2D1Bitmap1> MakeArtBitmap(const BYTE* pbgra, UINT w, UINT h, UINT stride) { return HalfBitmap(ArtHalf(pbgra, w, h, stride, g_pw), w, h); }
+
+// Decoding a cover (often a 1000 px JPEG), converting it and reading its palette took up to 50 ms: a visible
+// hitch on every song change. It now runs on a worker thread; the render thread only uploads the result.
+struct ArtResult {
+    std::vector<uint16_t> px; UINT w = 0, h = 0;
+    kstyle::Art art; bool hasPal = false; Pal pal;
+};
+
+ArtResult DecodeArt(std::vector<uint8_t> bytes, float white) {
+    ArtResult r;
+    if (bytes.empty()) return r;
+    HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        ComPtr<IWICImagingFactory> wic;
+        ComPtr<IWICStream> st; ComPtr<IWICBitmapDecoder> dec; ComPtr<IWICBitmapFrameDecode> fr; ComPtr<IWICFormatConverter> cv;
+        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+            SUCCEEDED(wic->CreateStream(&st)) && SUCCEEDED(st->InitializeFromMemory(bytes.data(), (DWORD)bytes.size())) &&
+            SUCCEEDED(wic->CreateDecoderFromStream(st.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr)) &&
+            SUCCEEDED(wic->CreateFormatConverter(&cv)) && SUCCEEDED(cv->Initialize(fr.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) {
+            UINT aw = 0, ah = 0;
+            cv->GetSize(&aw, &ah);
+            // the card shows ~50 px and the background is blurred: 512 px is plenty
+            UINT tw = aw, th = ah;
+            if (aw > 512 || ah > 512) { tw = aw >= ah ? 512 : std::max(1u, 512 * aw / ah); th = aw >= ah ? std::max(1u, 512 * ah / aw) : 512; }
+            if (tw && th) {
+                std::vector<BYTE> b((size_t)tw * th * 4);
+                if (tw != aw || th != ah) {
+                    ComPtr<IWICBitmapScaler> sc; wic->CreateBitmapScaler(&sc);
+                    sc->Initialize(cv.Get(), tw, th, WICBitmapInterpolationModeFant);
+                    sc->CopyPixels(nullptr, tw * 4, (UINT)b.size(), b.data());
+                } else {
+                    cv->CopyPixels(nullptr, tw * 4, (UINT)b.size(), b.data());
+                }
+                r.px = ArtHalf(b.data(), tw, th, tw * 4, white); r.w = tw; r.h = th;
+            }
+            // palette: a hue histogram weighted by saturation and brightness; the strongest hue, then the strongest
+            // one at least 50 degrees away (or a split complement when the cover is one colour)
+            ComPtr<IWICBitmapScaler> scl; wic->CreateBitmapScaler(&scl); scl->Initialize(cv.Get(), 32, 32, WICBitmapInterpolationModeFant);
+            std::vector<BYTE> px(32 * 32 * 4); scl->CopyPixels(nullptr, 32 * 4, (UINT)px.size(), px.data());
+            r.art = kstyle::AnalyzeArt(px.data(), 32, 32, 32 * 4);
+            float bins[24] = {}, sat[24] = {};
+            for (size_t i = 0; i < px.size(); i += 4) {
+                C3 c{px[i + 2] / 255.f, px[i + 1] / 255.f, px[i] / 255.f}; float hh, s, v; ToHsv(c, hh, s, v);
+                if (s < 0.18f || v < 0.18f) continue;
+                int bb = std::min(23, (int)(hh * 24)); float w = s * s * (0.4f + v); bins[bb] += w; sat[bb] += s * w;
+            }
+            int b1 = 0; for (int i = 1; i < 24; i++) if (bins[i] > bins[b1]) b1 = i;
+            if (bins[b1] <= 0.5f) { r.pal = PalFromHue(0.93f, 0.6f, 0.55f); }   // grey cover: a neutral rose/cyan
+            else {
+                int b2 = -1; for (int i = 0; i < 24; i++) { int d = std::abs(i - b1); d = std::min(d, 24 - d); if (d >= 4 && bins[i] > bins[b1] * 0.12f && (b2 < 0 || bins[i] > bins[b2])) b2 = i; }
+                float h1 = (b1 + 0.5f) / 24, h2 = b2 >= 0 ? (b2 + 0.5f) / 24 : h1 + 0.42f;
+                r.pal = PalFromHue(h1, sat[b1] / bins[b1] * 1.1f, h2);
+            }
+            r.hasPal = true;
+        }
+    }
+    if (SUCCEEDED(co)) CoUninitialize();
+    return r;
+}
+
+std::future<ArtResult> g_artJob;
+
 void LoadArt(const std::vector<uint8_t>& bytes) {
     S.art.Reset(); S.artBlur.Reset(); S.hasArtPal = false; S.artP = {};
     if (bytes.empty()) return;
-    ComPtr<IWICImagingFactory> wic;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) return;
-    ComPtr<IWICStream> st; ComPtr<IWICBitmapDecoder> dec; ComPtr<IWICBitmapFrameDecode> fr; ComPtr<IWICFormatConverter> cv;
-    if (FAILED(wic->CreateStream(&st)) || FAILED(st->InitializeFromMemory((BYTE*)bytes.data(), (DWORD)bytes.size())) ||
-        FAILED(wic->CreateDecoderFromStream(st.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) || FAILED(dec->GetFrame(0, &fr)) ||
-        FAILED(wic->CreateFormatConverter(&cv)) || FAILED(cv->Initialize(fr.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return;
-    g_text.Ctx()->CreateBitmapFromWicBitmap(cv.Get(), nullptr, &S.art);
-    // palette: a hue histogram weighted by saturation and brightness; the strongest hue, then the strongest
-    // one at least 50 degrees away (or a split complement when the cover is one colour)
-    ComPtr<IWICBitmapScaler> scl; wic->CreateBitmapScaler(&scl); scl->Initialize(cv.Get(), 32, 32, WICBitmapInterpolationModeFant);
-    std::vector<BYTE> px(32 * 32 * 4); scl->CopyPixels(nullptr, 32 * 4, (UINT)px.size(), px.data());
-    S.artP = kstyle::AnalyzeArt(px.data(), 32, 32, 32 * 4);
-    float bins[24] = {}, sat[24] = {};
-    for (size_t i = 0; i < px.size(); i += 4) {
-        C3 c{px[i + 2] / 255.f, px[i + 1] / 255.f, px[i] / 255.f}; float h, s, v; ToHsv(c, h, s, v);
-        if (s < 0.18f || v < 0.18f) continue;
-        int b = std::min(23, (int)(h * 24)); float w = s * s * (0.4f + v); bins[b] += w; sat[b] += s * w;
-    }
-    int b1 = 0; for (int i = 1; i < 24; i++) if (bins[i] > bins[b1]) b1 = i;
-    if (bins[b1] <= 0.5f) { S.hasArtPal = true; S.artPal = PalFromHue(0.93f, 0.6f, 0.55f); return; }   // grey cover: a neutral rose/cyan
-    int b2 = -1; for (int i = 0; i < 24; i++) { int d = std::abs(i - b1); d = std::min(d, 24 - d); if (d >= 4 && bins[i] > bins[b1] * 0.12f && (b2 < 0 || bins[i] > bins[b2])) b2 = i; }
-    float h1 = (b1 + 0.5f) / 24, h2 = b2 >= 0 ? (b2 + 0.5f) / 24 : h1 + 0.42f;
-    S.artPal = PalFromHue(h1, sat[b1] / bins[b1] * 1.1f, h2);
-    S.hasArtPal = true;
+    g_artJob = std::async(std::launch::async, DecodeArt, bytes, g_pw);   // a newer job simply replaces an older one
 }
 
+// once per frame: take a finished cover from the worker
+void PollArt() {
+    if (!g_artJob.valid() || g_artJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    ArtResult r = g_artJob.get();
+    S.art = HalfBitmap(r.px, r.w, r.h); S.artBlur.Reset();
+    S.artP = r.art;
+    S.hasArtPal = r.hasPal; S.artPal = r.pal;
+}
 float HueToward(float h, float target, float k) { float d = std::fmod(target - h + 1.5f, 1.0f) - 0.5f; return std::fmod(h + d * k + 1, 1.0f); }
 // the direction grades the cover's colours: which one is the light, how saturated, duotone or mono, warm or cold
 Pal StylePal(const LyricSettings& set) {
     float h1 = S.artP.h1, s1 = S.artP.s1, h2 = S.artP.h2;
-    if (!set.autoAccent || !S.artP.valid) { float v; ToHsv({set.accent[0], set.accent[1], set.accent[2]}, h1, s1, v); h2 = h1 + 0.42f; }
+    if (!set.autoAccent) { float v; ToHsv({set.accent[0], set.accent[1], set.accent[2]}, h1, s1, v); h2 = h1 + 0.42f; }
+    else if (!S.artP.valid || S.artP.sat < 0.08f) {
+        // no usable cover colour: the song's own hues from a hash of artist + title, stable per song, second hue 0.33-0.5 away
+        h1 = Hash1(S.idHash); h2 = h1 + 0.33f + 0.17f * Hash1(S.idHash ^ 0x9E3779B9u); s1 = 0.7f;
+    }
     float k = St().sat;
     auto col = [](float h, float s, float v) { return Lin(Hsv(h, Clamp01(s), v)); };
     Pal p = PalFromHue(h1, std::max(0.55f, s1) * k, h2);
@@ -1086,6 +1380,28 @@ Pal StylePal(const LyricSettings& set) {
     case kstyle::PalPastel: p.a = col(h1, 0.38f * k, 1); p.b = col(h2, 0.32f * k, 1); p.paper = Mix(Lin(C3{1, 1, 1}), p.a, 0.08f); break;
     case kstyle::PalSunset: p.a = col(HueToward(h1, 0.05f, 0.75f), 0.85f * k, 1); p.b = col(HueToward(h2, 0.92f, 0.75f), 0.7f * k, 1); p.paper = Lin(C3{1, 0.95f, 0.9f}); break;
     case kstyle::PalDeep: p.a = col(h1, 0.75f * k, 0.95f); p.b = col(0.11f, 0.6f * k, 1); p.paper = Lin(C3{0.98f, 0.94f, 0.9f}); break;
+    default: break;
+    }
+    return p;
+}
+// Section palettes, applied to the target the palette eases toward: a pre-chorus leans a toward b, a chorus is more
+// saturated and brighter with tinted paper and b pushed away from a, a bridge swaps a and b, and each later chorus
+// turns the hues a little further so the last one does not look like the first. Restrained styles keep their palette.
+float Gam(float c) { c = Clamp01(c); return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f; }
+C3 Gam(C3 c) { return {Gam(c.r), Gam(c.g), Gam(c.b)}; }
+Pal GradeSec(Pal p, int sec, int num) {
+    if (Restrained() || sec == KVerse) return p;
+    float ha, sa, va, hb, sb, vb; ToHsv(Gam(p.a), ha, sa, va); ToHsv(Gam(p.b), hb, sb, vb);
+    auto col = [](float h, float s, float v) { return Lin(Hsv(h, Clamp01(s), v)); };
+    float turn = 0.03f * std::min(3, std::max(0, num - 1));
+    switch (sec) {
+    case KPre: ha = HueToward(ha, hb, 0.2f); p.a = col(ha, sa, va); break;
+    case KChorus:
+        p.a = Mul(col(ha + turn, sa * 1.12f + 0.05f, va), 1.12f);
+        p.b = col(HueToward(hb, ha + 0.5f, 0.45f) + turn, sb, vb);
+        p.paper = Mix(p.paper, p.a, 0.15f);
+        break;
+    case KBridge: std::swap(p.a, p.b); break;
     default: break;
     }
     return p;
@@ -1110,13 +1426,13 @@ void DrawBackground(float sw, float sh, const MusicState& ms) {
             ComPtr<ID2D1Effect> blur; ctx->CreateEffect(CLSID_D2D1GaussianBlur, &blur);
             blur->SetInput(0, S.art.Get()); blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 18.0f); blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
             D2D1_SIZE_U sz = S.art->GetPixelSize();
-            ctx->CreateBitmap(sz, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &S.artBlur);
+            ctx->CreateBitmap(sz, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED)), &S.artBlur);
             ComPtr<ID2D1Image> old; ctx->GetTarget(&old); ctx->SetTarget(S.artBlur.Get()); ctx->Clear(); ctx->DrawImage(blur.Get()); ctx->SetTarget(old.Get());
         }
         D2D1_SIZE_F as = S.artBlur->GetSize(); float k = std::max(sw / as.width, sh / as.height) * 1.15f, t = (float)S.lastFrame;
         float dx = std::sin(t * 0.03f) * sw * 0.02f, dy = std::cos(t * 0.025f) * sh * 0.015f;
         ctx->SetTransform(Mat::Scale(k, k) * Mat::Translation((sw - as.width * k) / 2 + dx, (sh - as.height * k) / 2 + dy));
-        ctx->DrawBitmap(S.artBlur.Get(), nullptr, o * 0.6f * g_pw, D2D1_INTERPOLATION_MODE_LINEAR);
+        ctx->DrawBitmap(S.artBlur.Get(), nullptr, o * 0.6f, D2D1_INTERPOLATION_MODE_LINEAR);   // already at paper white
         ctx->SetTransform(Mat::Identity());
         ctx->FillRectangle({0, 0, sw, sh}, g_text.Brush(0, 0, 0, g_set.dim * o));
         return;
@@ -1135,7 +1451,7 @@ void DrawInfo(float sw, float sh, double now) {
     if (!g_set.showInfo || !S.np.valid || S.np.title.empty()) return;
     auto* ctx = Ctx();
     float s = sh / 1080.0f, x = sw * 0.03f, y = sh * 0.935f, art = 46 * s;
-    if (S.art) { ctx->SetTransform(Mat::Identity()); ctx->DrawBitmap(S.art.Get(), {x, y - art, x + art, y}, 0.85f * g_pw, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC); }
+    if (S.art) { ctx->SetTransform(Mat::Identity()); ctx->DrawBitmap(S.art.Get(), {x, y - art, x + art, y}, 0.85f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC); }
     else { ctx->SetTransform(Mat::Identity()); ctx->FillRectangle({x, y - art, x + art, y}, Solid(Col(S.pal.a, 0.5f * g_pw, 0.5f))); }
     float tx = x + art + 14 * s;
     // static and small: hinted DirectWrite text, sharper than outlines at this size
@@ -1215,8 +1531,10 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         S.track = S.np.trackId; S.hasLyrics = false; S.ly = Lyrics{}; S.idx = -99;
         LOG("now playing: %s - %s (%.0f s, %s)", Narrow(S.np.artist).c_str(), Narrow(S.np.title).c_str(), S.np.duration, S.np.playing ? "playing" : "paused");
         for (auto& l : S.lines) Retire(l, now, XDissolve, 0.4f);
-        S.decided = false; S.audio = {}; S.lastComp = S.lastComp2 = -1;
+        S.decided = false; S.audio = {}; S.lastComp = S.lastComp2 = S.lastEn = -1;
+        S.idHash = HashStr(LowerW(S.np.artist + L"|" + S.np.title));
         S.kickCount = ms.kicks; S.dropCount = ms.drops;   // counts so far belong to before this track: only new ones are events
+        S.lyricUntil = now; S.leadBar = -1; S.leadTarget = 0;
         if (demo::Active()) {
             S.ly = demo::Song(); S.hasLyrics = true;
             // OVERCAST_DEMO_DELIVERY=miss: nothing at first, plain lyrics with guessed times 1.5 s later;
@@ -1238,12 +1556,13 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
             if (demo::ArtPixels(px, aw, ah)) {
                 S.artP = kstyle::AnalyzeArt(px.data(), aw, ah, aw * 4);
                 S.art.Reset(); S.artBlur.Reset(); S.artId = S.np.artId;
-                g_text.Ctx()->CreateBitmap(D2D1::SizeU(aw, ah), px.data(), aw * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &S.art);
+                S.art = MakeArtBitmap(px.data(), aw, ah, aw * 4);
             }
         }
         else if (!S.np.title.empty()) lyrics::Request(S.track, S.np.title, S.np.artist, S.np.album, S.np.duration);
     }
     if (S.np.artId != S.artId) { S.artId = S.np.artId; LoadArt(S.np.art); }
+    PollArt();
     Lyrics got;
     bool have = lyrics::Take(S.track, got);
     if (!have && demo::Active() && S.demoDeliverAt > 0 && now >= S.demoDeliverAt) { got = S.demoDeliver; have = true; S.demoDeliverAt = 0; }
@@ -1274,7 +1593,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
                         if (it.role == RLabel || it.role == RAdlib || it.word < 0 || it.word >= (int)nl.words.size() || it.t <= now) continue;
                         double nt = std::max(now + 0.02, now + (nl.words[it.word].t - posNow));
                         double ne = it.word + 1 < (int)nl.words.size() ? now + (nl.words[it.word + 1].t - posNow) : nt + 0.6;
-                        if (!it.early && it.appear > now) it.appear = nt - (it.enter == ESlam ? 0.0 : 0.08);
+                        if (!it.early && it.appear > now) it.appear = nt - (it.enter == ESlam || it.enter >= ESpin ? 0.0 : 0.08);
                         it.t = nt; it.tEnd = std::max(nt + 0.12, ne); upd++;
                     }
                     L.sungEnd = 0; for (auto& it : L.items) L.sungEnd = std::max(L.sungEnd, it.t);
@@ -1292,9 +1611,28 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     if (S.decided && (g_set.look != S.lastForced || std::fabs(g_set.variety - S.lastVariety) > 0.01f)) Decide(set, "setting changed", false);
     // palette eases toward the cover's colours as the direction grades them
     Pal target = StylePal(set);
-    auto ease = [&](C3& c, C3 t) { c.r = Approach(c.r, t.r, 2, dt); c.g = Approach(c.g, t.g, 2, dt); c.b = Approach(c.b, t.b, 2, dt); };
+    {
+        // the section of the line that is live grades the palette (see GradeSec); the ease below makes it a glide of about half a second
+        int sec = KVerse, num = 1;
+        for (auto& l : S.lines) if (l.kind == 0 && l.retireAt > 1e17) { sec = l.sec; num = l.num; }
+        target = GradeSec(target, sec, sec == KChorus ? num : 1);
+    }
+    auto ease = [&](C3& c, C3 t) { c.r = Approach(c.r, t.r, 6, dt); c.g = Approach(c.g, t.g, 6, dt); c.b = Approach(c.b, t.b, 6, dt); };
     if (S.prevNow == 0) S.pal = target;
     ease(S.pal.a, target.a); ease(S.pal.b, target.b); ease(S.pal.paper, target.paper);
+    {
+        // settings changed by hand apply now: colours snap, and the line on screen is laid out again
+        static LyricSettings last; static bool init = false;
+        bool colour = init && (last.autoAccent != set.autoAccent || last.accent[0] != set.accent[0] || last.accent[1] != set.accent[1] || last.accent[2] != set.accent[2] || last.look != set.look);
+        bool layout = init && (last.scale != set.scale || last.area != set.area || last.layout != set.layout || last.themeSet != set.themeSet ||
+                               last.look != set.look || last.background != set.background);
+        if (colour) S.pal = target;
+        if (layout && S.hasLyrics && S.idx >= 0) {
+            for (auto& l : S.lines) if (!l.isTitle) Retire(l, now, XDissolve, 0.12f);
+            S.idx = -100;
+        }
+        last = set; init = true;
+    }
     S.status = demo::Active() ? std::wstring(L"demo song") : lyrics::Status();
     if (S.dec.st.name[0]) S.status += L" | now showing: " + Widen(S.dec.st.name) + (g_set.look > 0 ? L" (chosen)" : L" (follows the song)");
 
@@ -1317,9 +1655,34 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     S.lastPos = playing ? pos : -1e9;
     S.lastPosAt = now;
 
+    // ---- the music's beat grid and shape for this frame (GridBeat, BeatAt and everything that follows the build, breakdown, drop)
+    {
+        float rk = std::min(1.0f, set.react * 1.6f);
+        bool want = playing && ms.beatPeriod > 0.2 && ms.beatPeriod < 1.6 && ms.beatConf >= (g_grid.on ? 0.4f : 0.5f);   // a little hysteresis: no flicker around 0.5
+        g_grid.on = want; g_grid.prev = ms.nextBeatAt - ms.beatPeriod; g_grid.period = ms.beatPeriod > 0 ? ms.beatPeriod : 0.5; g_grid.idx = ms.beatIndex; g_grid.bars = ms.barConf >= 0.5f;
+        float bpm = ms.beatPeriod > 0 ? (float)(60.0 / ms.beatPeriod) : ms.bpm;
+        // hardness: loud, busy and fast is hard; a ballad is soft. Remapped so the usual range spreads over 0..1
+        float hard = Clamp01((0.5f * S.energy + 0.3f * S.mood + 0.2f * Smooth(80, 175, bpm) - 0.15f) / 0.7f);
+        g_hard = Approach(g_hard, hard, 1.5f, dt);
+        g_amp = Lerp(0.45f, 1.3f, g_hard) * (0.7f + 0.3f * std::min(1.3f, St().camAmt));
+        float bt = playing ? ms.build * (0.6f + 0.4f * g_hard) * rk : 0, ct = playing ? ms.breakdown * (1 - Clamp01(ms.build * 2)) * rk : 0;
+        g_build = bt > g_build ? Approach(g_build, bt, 12, dt) : Approach(g_build, bt, 5, dt);   // up fast, and down fast right after a drop
+        g_calm = Approach(g_calm, ct, 2.0f, dt);
+        float du = (float)(now - S.dropAt);
+        g_spread = -0.035f * std::pow(g_build, 1.2f) + 0.05f * g_calm + (du >= 0 && du < 2 ? 0.11f * std::exp(-du * 4.5f) * rk * (0.5f + 0.5f * g_hard) : 0.0f);
+        // which accent leads: rotates on bar boundaries (every 4 bars in loud parts, every 8 in quiet ones), never mid-bar
+        if (g_grid.on && g_grid.bars && !Restrained()) {
+            int bar = (g_grid.idx - 1 + (int)std::floor((now - g_grid.prev) / g_grid.period)) >> 2;
+            if (bar != S.leadBar) { S.leadBar = bar; S.leadTarget = (bar / (g_hard > 0.55f ? 4 : 8)) & 1; }
+            g_lead = Approach(g_lead, (float)S.leadTarget, 14, dt);
+        } else g_lead = Approach(g_lead, 0.0f, 1.5f, dt);
+    }
+
     // which line is current (switch a little early so the camera arrives on the first word)
     int want = -1;
-    if (S.hasLyrics && playing) {
+    // unknown position, or plain text with guessed times (lines spread evenly over the song, which has nothing to do
+    // with when they are sung): no line, the title card shows
+    if (S.hasLyrics && playing && S.np.located && !S.ly.estimated) {
         for (int i = 0; i < (int)S.ly.lines.size(); i++) if (S.ly.lines[i].t <= pos + 0.42) want = i; else break;
     }
     if (S.hasLyrics && playing && want != S.idx) {
@@ -1328,6 +1691,8 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         else {
             const Line& L = S.ly.lines[want];
             const Line* next = want + 1 < (int)S.ly.lines.size() ? &S.ly.lines[want + 1] : nullptr;
+            // (diagnosis) how the line's arrival compares with when it is sung: lead = shown before its first word
+            LOG("lyrics: line %d at song %.2f s, lead %+.2f s, sync %+.2f s (conf %.2f)", want, pos, L.t - pos, sync::Offset(), sync::Confidence());
             double dur = next ? next->t - L.t : 0;
             double t0 = now + (L.t - pos);
             g_words.clear(); g_wt.clear(); g_wEnd.clear();
@@ -1347,7 +1712,9 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
             }
         }
     }
-    if (playing && S.lines.empty() && !S.np.title.empty() && (S.hasLyrics ? S.idx == -1 : S.idx == -99)) {
+    // (lines on their way out stay in the list for 2.5 s; waiting for them left the screen empty that long)
+    bool noneLive = std::none_of(S.lines.begin(), S.lines.end(), [](const LineC& l) { return l.retireAt > 1e17; });
+    if (playing && noneLive && !S.np.title.empty() && (S.hasLyrics ? S.idx == -1 : S.idx == -99)) {
         // title card while lyrics load, when there are none, and through the intro before the first line
         g_words = {S.np.title}; if (!S.np.artist.empty()) g_words.push_back(S.np.artist);
         g_wt.assign(g_words.size(), now + 0.2); g_wEnd.assign(g_words.size(), now + 2);
@@ -1357,7 +1724,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
 
     // beat events: kicks punch the camera, drops get their moment
     // only an increase is a new event; a counter that goes down (a reset) is just followed silently
-    if (ms.kicks > S.kickCount) S.kicks[S.kickI++ % 8] = {now, ms.kick * (0.4f + S.mood)};
+    if (ms.kicks > S.kickCount && !g_grid.on) S.kicks[S.kickI++ % 8] = {now, ms.kick * (0.4f + S.mood)};   // with a grid the beat is predicted instead (GridBeat)
     S.kickCount = ms.kicks;
     if (ms.drops < S.dropCount) S.dropCount = ms.drops;
     if (ms.drops > S.dropCount) {
@@ -1365,7 +1732,12 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         if (now - S.dropAt > 1.0) S.dropAt = now;
     }
     // heroes that slam in hit like a drum: flash, split, punch; drop lines throw rings
-    for (auto& L : S.lines) for (auto& it : L.items)
+    for (auto& L : S.lines) for (auto& it : L.items) {
+        // a chorus hero in a style without ghost copies leaves one echo that sinks into the depth when it lights
+        if (it.role == RHero && L.chorus && !St().echoes && L.retireAt > 1e17 && it.alpha > 0 && it.t > std::max(S.prevNow, now - 0.1) && it.t <= now) {
+            float k = it.fs / 100;
+            S.echoes.push_back({it.g, Mat::Scale(k, k) * Mat::Rotation(it.rot) * Mat::Translation(it.x, it.y) * LineM(L, it.t), it.t, 2});
+        }
         if (it.role == RHero && it.enter == ESlam && it.t > S.prevNow && it.t <= now) {
             S.hitAt = it.t; S.hitStr = L.drop ? 1.0f : 0.55f;
             S.kicks[S.kickI++ % 8] = {it.t, 0.8f};
@@ -1378,6 +1750,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
                 }
             }
         }
+    }
     // events: each word as it lights (same clock as the sweep), word effects, glitches. The window never reaches
     // further back than 0.1 s, so words jumped over by a seek stay silent.
     if (playing) {
@@ -1409,18 +1782,42 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         for (size_t i = 0; i < S.pend.size();) { if (S.pend[i].at <= now) { SendEv(S.pend[i].e); S.pend.erase(S.pend.begin() + i); } else i++; }
     } else S.pend.clear();
     S.prevNow = now;
+    {
+        // beat values for this frame, shared by every word: the kick punch (bump, colour lean) and the drop's a/b swap
+        float rk = std::min(1.0f, g_set.react * 1.6f), du2 = (float)(now - S.dropAt);
+        g_pr = !playing ? 0.0f : Clamp01(std::max(0.0f, BeatAt(now)));
+        g_swap = Restrained() || g_set.react <= 0 || du2 < 0 || du2 > 2.4f ? 0.0f : Smooth(0, 0.08f, du2) * (1 - Smooth(1.6f, 2.4f, du2)) * rk;
+    }
     S.lines.erase(std::remove_if(S.lines.begin(), S.lines.end(), [&](const LineC& l) { return now - l.retireAt > 2.5; }), S.lines.end());
     S.echoes.erase(std::remove_if(S.echoes.begin(), S.echoes.end(), [&](const Echo& e) { return now - e.t0 > 1.7; }), S.echoes.end());
     S.rings.erase(std::remove_if(S.rings.begin(), S.rings.end(), [&](const Ring& r) { return now - r.t0 > 0.8; }), S.rings.end());
 
+    // lyric-free visuals: wait until no sung line has had anything left to sing for 2 s, fade out before the next one is due
+    {
+        double until = S.lyricUntil;
+        for (auto& l : S.lines) if (l.kind == 0 && l.retireAt > 1e17) for (auto& it : l.items) if (it.role != RLabel) until = std::max(until, it.tEnd);
+        S.lyricUntil = until;
+        float target = playing && now > until + 2.0 ? 1.0f : 0.0f;
+        if (target > 0 && S.hasLyrics) {
+            int ni = std::max(0, S.idx + 1);
+            while (ni < (int)S.ly.lines.size() && (S.ly.lines[ni].inst || S.ly.lines[ni].text.empty())) ni++;
+            if (ni < (int)S.ly.lines.size()) target *= Smooth(0.15f, 1.1f, (float)(S.ly.lines[ni].t - pos));
+        }
+        g_idle = target > g_idle ? Approach(g_idle, target, 1.6f, dt) : Approach(g_idle, target, 9.0f, dt);
+        if (g_idle < 0.004f) g_idle = 0;
+    }
+
     // global light: flashes and chromatic split decay quickly
-    float du = (float)(now - S.dropAt), hu = (float)(now - S.hitAt);
-    float flash = std::max(du >= 0 ? std::exp(-du * 3.5f) : 0.0f, hu >= 0 ? S.hitStr * std::exp(-hu * 7) : 0.0f) * std::min(1.0f, g_set.react * 1.6f);
+    float du = (float)(now - S.dropAt), hu = (float)(now - S.hitAt), rkf = std::min(1.0f, g_set.react * 1.6f);
+    float flash = std::max(du >= 0 ? std::exp(-du * 3.5f) : 0.0f, hu >= 0 ? S.hitStr * std::exp(-hu * 7) : 0.0f) * rkf;
+    flash = std::min(1.0f, flash + g_pr * 0.15f);   // the beat's own small flash
     float glitch = 0;
     for (auto& L : S.lines) for (auto& it : L.items) if (it.enter == EGlitch && now >= it.appear && now - it.appear < 0.3) glitch = 0.6f;
-    float chroma = std::min(1.0f, flash * 0.9f + glitch + Punch(now) * 0.12f * g_set.react) * St().chroma;
+    float tear = du >= 0 && du < 0.5f ? std::exp(-du * 13) * rkf : 0.0f;   // the drop's RGB split and scan tear
+    float chroma = std::min(1.0f, flash * 0.9f + glitch + Punch(now) * 0.12f * g_set.react + g_pr * 0.12f + tear * 0.7f + g_build * g_build * 0.35f) * St().chroma;
 
     // ---- draw
+    g_freeze = true; g_freezeT = now;
     bool post = kpost::Prepare(g_text.Output());
     kpost::TimerBegin();
     bool idle = !playing || !S.np.valid;
@@ -1435,6 +1832,8 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     DrawBackground(sw, sh, ms);
     if (idle && set.idleClock) DrawClock(sw, sh);
     else if (!idle) {
+        DrawIdle(now);
+        DrawShock(now);
         for (auto& L : S.lines) DrawLine(L, now);
         DrawRings(now);
     }
@@ -1445,10 +1844,17 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         kpost::Params p;
         p.pw = g_pw; p.glow = set.glow * 1.3f * St().glow; p.chroma = chroma; p.flash = flash; p.shadow = St().shadow; p.time = (float)now; p.scan = St().scan;
         p.grain = St().grain;
+        // light on the type: streaks on hard hits (the bar's first beat most), heat shimmer in a build, scan tear on a drop, an afterglow
+        float gl = (0.3f + 0.7f * Clamp01(St().glow)) * std::min(1.0f, set.glow), hitG = g_grid.on ? std::max(0.0f, GridBeat(now)) : 0.0f;
+        p.streak = Clamp01(hitG * hitG * 0.9f + flash * 0.6f + g_build * 0.15f) * gl;
+        p.heat = std::pow(g_build, 1.2f) * (0.35f + 0.65f * Clamp01(St().camAmt));
+        p.tear = std::min(1.0f, tear + glitch * 0.25f) * (St().chroma > 0.05f ? 1.0f : 0.5f);
+        p.trail = (0.12f + 0.3f * g_hard) * Clamp01(St().glow) * std::min(1.0f, set.glow); p.trailTau = 0.1f + 0.1f * g_hard; p.dt = dt;
         p.threshold = St().threshold;   // only light above paper white blooms: white type stays crisp, hot cores and accents glow
         kpost::Run(p);
     }
     kpost::TimerEnd();
+    g_freeze = false;
     // test aid: OVERCAST_LYRICS_DUMP="dir|background.png|first|every|count" saves the bare lyric layer in demo runs
     if (demo::Active() && post) {
         static std::wstring dumpDir, dumpBg; static double dumpNext = -1, dumpEvery = 1; static int dumpLeft = 0, dumpN = 0; static std::vector<double> dumpAt;
@@ -1462,6 +1868,20 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
                 if (parts[2].find(L',') != std::wstring::npos) { size_t a = 0; while (a < parts[2].size()) { size_t b = parts[2].find(L',', a); if (b == std::wstring::npos) b = parts[2].size(); dumpAt.push_back(_wtof(parts[2].substr(a, b - a).c_str())); a = b + 1; } dumpNext = dumpAt[0]; dumpLeft = (int)dumpAt.size(); }
             }
         }
+        // every <= 0: frame mode. Every rendered frame (every Nth when every = -N) from `first` on is dumped, counted in
+        // frames and not by float time, so the fixed 1/60 s demo step gives exactly one file per frame, none doubled or missing.
+        static int dumpFrameNo = 0; static bool dumpStarted = false;
+        if (dumpLeft > 0 && dumpEvery <= 0) {
+            if (!dumpStarted && now - 1000 >= dumpNext - 1e-6) { dumpStarted = true; dumpFrameNo = 0; }
+            if (dumpStarted) {
+                int stride = std::max(1, (int)std::lround(-dumpEvery));
+                if (dumpFrameNo++ % stride == 0) {
+                    wchar_t p[64]; swprintf_s(p, L"\\l_%05d.png", dumpN++);
+                    kpost::Dump(dumpDir + p, dumpBg, g_pw);
+                    dumpLeft--;
+                }
+            }
+        } else
         if (dumpLeft > 0 && now - 1000 >= dumpNext) {
             wchar_t p[64]; swprintf_s(p, L"\\l_%03d.png", dumpN++);
             kpost::Dump(dumpDir + p, dumpBg, g_pw);

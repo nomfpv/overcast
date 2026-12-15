@@ -299,6 +299,17 @@ MusicState Music() {
         double d = p - sp.a;
         m.drop = d < 3 ? (float)std::exp(-d * 1.2) : 0;
     }
+    // the beat grid (analyzer.h), on the same simulated clock as `now` in the lyric frame (Clock())
+    {
+        bool hasBeat = sp.kicks4 || sp.hats;
+        m.beatConf = m.barConf = hasBeat ? 1.0f : 0.0f;
+        m.beatPeriod = kBeat;
+        m.nextBeatAt = Clock() + (kBeat - since);
+        m.beatIndex = beat + 1 + loops * 10000;   // the beat at nextBeatAt; 10000 is a multiple of 4, so bars stay aligned
+        m.breakdown = (sp.energy < 0.35f && !sp.kicks4) ? 1.0f : 0.0f;
+        for (auto& s : kSpans)
+            if (s.drop && g_level >= 1 && p >= s.a - 4 && p < s.a) m.build = (float)((p - (s.a - 4)) / 4);
+    }
     // voice present while a line is being sung
     for (auto& L : g_song.lines) if (!L.inst && !L.words.empty() && p >= L.words.front().t - 0.1 && p <= L.words.back().t + 0.6) m.vocal = 0.8f;
     return m;

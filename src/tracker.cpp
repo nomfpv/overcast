@@ -1,7 +1,25 @@
 #include "tracker.h"
 #include <dwmapi.h>
+#include <atomic>
 
 namespace {
+// Scanning every window costs ~0.25 ms (about 200 top-level windows, a few calls each), which at 280 fps is 7 % of a
+// core, and nearly always finds nothing new. Windows says when something that matters happens (a window moves,
+// opens, closes, hides, minimizes, changes z-order, is cloaked, takes the focus): then the next frame scans.
+// A scan every 100 ms stays as a safety net for anything that raises no event.
+std::atomic<bool> g_windowsChanged{true};
+bool g_hooked = false;   // false (a hook failed): scan every frame, as before
+void CALLBACK OnWinEvent(HWINEVENTHOOK, DWORD, HWND, LONG idObject, LONG, DWORD, DWORD) {
+    if (idObject == OBJID_WINDOW) g_windowsChanged = true;   // not the caret, the cursor or the contents of a window
+}
+void HookWindowEvents() {
+    const DWORD ranges[][2] = {{EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND}, {EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND},
+                               {EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND}, {EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER},
+                               {EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE}, {EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED}};
+    g_hooked = true;   // delivered through the message loop of the thread that calls Update
+    for (auto& r : ranges)
+        if (!SetWinEventHook(r[0], r[1], nullptr, OnWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)) g_hooked = false;
+}
 struct Win { HWND h; RECT r; };
 
 bool Usable(HWND h, const std::vector<HWND>& own, RECT& out) {
@@ -30,6 +48,13 @@ int WindowTracker::SlotFor(HWND h) {
 }
 
 void WindowTracker::Update(double dt) {
+    static bool once = (HookWindowEvents(), true);
+    (void)once;
+    sinceScan_ += dt;
+    bool ev = g_windowsChanged.exchange(false);
+    if (!ev && g_hooked && sinceScan_ < 0.1) return;
+    dt = sinceScan_;   // speeds are measured between scans
+    sinceScan_ = 0;
     std::vector<Win> wins;
     struct Ctx { std::vector<Win>* w; const std::vector<HWND>* own; } c{&wins, &ownWindows};
     EnumWindows([](HWND h, LPARAM lp) -> BOOL {

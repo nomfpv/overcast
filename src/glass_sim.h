@@ -20,7 +20,8 @@ public:
     void Step(float dt, const GlassParams& p);
     void Finger(float x0, float y0, float x1, float y1, float radius);   // cursor wipe of the inner condensation
     void Clear();
-    void Shake(float strength);   // the pane shudders (music drops): drops break loose and run, beads jitter
+    void Shake(float strength);
+    void Thin(float keep);        // keep about this fraction of the water (the water setting was turned down)   // the pane shudders (music drops): drops break loose and run, beads jitter
     std::vector<DropInstance> drops;    // output for this frame
     std::vector<StampInstance> stamps;  // output for this frame
     size_t Count() const { return d_.size(); }

@@ -53,6 +53,12 @@ void GlassSim::Shake(float s) {
     }
 }
 
+void GlassSim::Thin(float keep) {
+    keep = Clamp01(keep);
+    if (keep >= 0.999f) return;
+    d_.erase(std::remove_if(d_.begin(), d_.end(), [&](const D&) { return rng_.F() > keep; }), d_.end());
+}
+
 void GlassSim::Clear() { d_.clear(); std::fill(wetT_.begin(), wetT_.end(), -1e9f); }
 
 float GlassSim::PowerLaw(float r0, float r1, float alpha) {

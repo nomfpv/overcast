@@ -522,11 +522,54 @@ std::wstring EstimateLrc(const std::wstring& plain, double dur) {
     return out;
 }
 
+// ---------------------------------------------------------------- which version of a song a title names
+
+// "Song - Slowed", "Song (Sped Up)", "Song - 2019 Edit", "Song (Hardtekk Remix)": the marker sits in a bracket or after
+// a " - ". Norm()/Clean() cut exactly that part off BOTH sides when titles are compared (so "Song - Slowed" == "Song"),
+// which is why the marker is read separately, from the raw titles. Remasters / album versions are deliberately no marker.
+enum { ArrRemix = 1, ArrEdit = 2, ArrLive = 4, ArrCover = 8, ArrExt = 16, ArrInst = 32 };
+struct Ver { int speed = 0; int arr = 0; };   // speed: -1 slower / +1 faster than the original; arr: arrangement bits
+
+Ver VersionOf(const std::wstring& title) {
+    static const std::wregex br(L"[\\(\\[【（]([^\\)\\]】）]*)[\\)\\]】）]"), dash(L"\\s[-–—]\\s"),
+        orig(L"original\\s+(?:mix|version|edit)"),
+        down(L"\\b(?:slowed|day\\s*core)\\b|降速|慢速|减速|降调"),   // not "slow down": that is a song title
+        up(L"\\b(?:sped[\\s\\-]*up|speed(?:ed)?[\\s\\-]*up|speedup|night\\s*core(?:d)?)\\b|加速|升调"),
+        weak(L"(?:\\s|[+&]|and|n|version|ver|reverb(?:ed)?|slow(?:er)?|fast(?:er)?)+"),   // a segment made only of such words ("Slow + Reverb")
+        remix(L"\\b(?:remix|rmx|rework(?:ed)?|bootleg|mashup|vip|flip|mix|dub|refix)\\b|混音"),
+        edit(L"\\bedit\\b|re-?edit|\\bradio\\b|single version|short version"),
+        live(L"\\blive\\b|unplugged|acoustic|\\bsessions?\\b|in concert|演唱会|现场"),
+        cover(L"\\bcover\\b|翻唱"), ext(L"\\bextended\\b|long version"), inst(L"\\binstrumental\\b|karaoke|伴奏");
+    std::vector<std::wstring> seg;
+    for (std::wsregex_iterator it(title.begin(), title.end(), br), end; it != end; ++it) seg.push_back(Lower((*it)[1].str()));
+    std::wstring rest = std::regex_replace(title, br, L" ");
+    bool first = true;
+    for (std::wsregex_token_iterator ti(rest.begin(), rest.end(), dash, -1), te; ti != te; ++ti) { if (!first) seg.push_back(Lower(ti->str())); first = false; }
+    Ver v;
+    // "Song Slowed Down", "Song Nightcore", "Song // slowed + reverb": the unmistakable words count wherever they stand
+    { std::wstring all = Lower(title); if (std::regex_search(all, down)) v.speed = -1; else if (std::regex_search(all, up)) v.speed = 1; }
+    for (auto s : seg) {
+        s = std::regex_replace(s, orig, L"");
+        if (std::regex_search(s, down)) v.speed = -1;
+        else if (std::regex_search(s, up)) v.speed = 1;
+        else if (std::regex_match(s, weak) && (s.find(L"slow") != std::wstring::npos || s.find(L"fast") != std::wstring::npos)) v.speed = s.find(L"slow") != std::wstring::npos ? -1 : 1;
+        // "Fast Car" is a title, "Song - Fast" is a version: only whole-segment matches count for the plain words above
+        if (std::regex_search(s, remix)) v.arr |= ArrRemix;
+        if (std::regex_search(s, edit)) v.arr |= ArrEdit;
+        if (std::regex_search(s, live)) v.arr |= ArrLive;
+        if (std::regex_search(s, cover)) v.arr |= ArrCover;
+        if (std::regex_search(s, ext)) v.arr |= ArrExt;
+        if (std::regex_search(s, inst)) v.arr |= ArrInst;
+    }
+    return v;
+}
+
 // ---------------------------------------------------------------- candidates
 
 struct Cand {
     std::wstring src, title, artist, lrc, lf, plain;   // lf: LRCLIB lyricsfile, turned into word timing in Prep
     std::wstring nt, na;            // normalised title / artist
+    Ver ver;                        // version marker in the entry's own title (slowed, remix, ...)
     double dur = 0;
     int prio = 0;                   // source preference on ties: lrclib, netease, kugou, qq
     bool word = false, instrumental = false;
@@ -540,6 +583,9 @@ struct Job {
     uint32_t track = 0;
     std::wstring title, artist, album, rawTitle, rawArtist;   // title/artist after FixMeta
     std::wstring nt, na, nraw, ntRaw;                         // normalised
+    Ver ver;                                                  // version marker in the player's title
+    bool video = false;                                       // a music-video title: runs longer than the song
+    bool lateDur = false;                                     // test hook: the duration is delivered late on purpose
     std::atomic<double> dur{0};
     std::mutex mu;
     std::condition_variable cv;
@@ -567,18 +613,29 @@ double ScoreOne(const Cand& c, const std::wstring& qt, const std::wstring& qa, c
     double inT = c.na.size() > 1 && nraw.find(c.na) != std::wstring::npos ? 0.9 : 0;
     // the same artist written in another script ("Jay Chou" / "周杰伦"): partial credit when the title matches
     if (!qa.empty() && !c.na.empty() && Latinish(c.na) != Latinish(qa) && st >= 0.8) sa = std::max(sa, 0.6);
-    double s = st * 3 + std::max(sa, inT) * 2 + DurTerm(dur, c.dur);
+    double s = st * 3 + std::max(sa, inT) * 2 + DurTerm(dur, c.dur);   // (DurTerm is only the ranking hint; whether the timing really fits is Fits())
     // an artist was given and nothing about this one matches: a same-titled song by someone else, even if the
     // duration happens to fit (title + duration alone would pass the threshold)
     if (!qa.empty() && std::max(sa, inT) <= 0) s -= 1.5;
     return s;
 }
 
+// The titles compare equal with their markers cut off, so the markers decide between "Song" and "Song - Slowed":
+// an entry with the track's own marker is the right one, an entry with another speed marker (or an arrangement the
+// track does not name) is the wrong recording. An entry WITHOUT a marker is neutral: it is the original that case A
+// (uniform speed change) scales, and what a plain track wants.
+double VerTerm(const Cand& c, const Job& j) {
+    double t = 0;
+    if (c.ver.speed) t += c.ver.speed == j.ver.speed ? 0.8 : -2.5;
+    if (c.ver.arr) t += (c.ver.arr & j.ver.arr) ? 0.8 : -1.2;
+    return t;
+}
+
 double Score(const Cand& c, const Job& j, double dur) {
     double s = ScoreOne(c, j.nt, j.na, j.nraw, dur);
     if (j.ntRaw != j.nt) s = std::max(s, ScoreOne(c, j.ntRaw, Norm(MainArtist(j.rawArtist)), j.nraw, dur) - 0.2);
     if (!j.na.empty()) s = std::max(s, ScoreOne(c, j.na, j.nt, j.nraw, dur) - 0.3);   // player swapped artist and title
-    return s;
+    return s + VerTerm(c, j);
 }
 
 double Threshold(const Job& j) { return j.na.empty() ? 2.9 : 3.2; }   // title-only: an exact title is all we can check
@@ -614,7 +671,7 @@ double Penalty(const Cand& c, double dur) {
 }
 
 void AddCand(Job& j, Cand c) {
-    c.nt = Norm(c.title); c.na = Norm(c.artist);
+    c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
     // could it pass at all, even with a perfect duration? if not, skip the parsing
     if (Score(c, j, 0) + 1.5 <= Threshold(j)) return;
     Prep(c, j);
@@ -626,7 +683,7 @@ void AddCand(Job& j, Cand c) {
 }
 
 void AddPlain(Job& j, Cand c) {
-    c.nt = Norm(c.title); c.na = Norm(c.artist);
+    c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
     if (Score(c, j, 0) + 1.5 <= Threshold(j)) return;
     std::lock_guard<std::mutex> l(j.mu);
     j.plains.push_back(std::make_shared<Cand>(std::move(c)));
@@ -680,6 +737,12 @@ std::vector<std::wstring> LrclibPaths(const Job& j) {
         if (j.title != ct || j.artist != ma) p.push_back(get(j.title, j.artist) + (j.album.empty() ? L"" : L"&album_name=" + Enc(j.album)));
         // free-text search matches any field, so it also catches swapped artist/title and spelling variants
         p.push_back(L"search?q=" + Enc(ct + L" " + ma));
+        // an altered version has its own entries ("Song - Slowed"): the plain queries above find the original's family
+        if (j.ver.speed || j.ver.arr) {
+            std::wstring w = j.ver.speed < 0 ? L" slowed" : j.ver.speed > 0 ? L" sped up" : L"";
+            if (j.ver.arr & ArrRemix) w += L" remix"; else if (j.ver.arr & ArrEdit) w += L" edit"; else if (j.ver.arr & ArrLive) w += L" live";
+            p.push_back(L"search?q=" + Enc(ct + w + L" " + ma));
+        }
     } else {
         p.push_back(L"search?q=" + Enc(ct));
     }
@@ -694,7 +757,7 @@ void ProvNetease(Job& j) {
     for (auto& s : r["result"]["songs"]) {
         Cand c; c.src = L"netease"; c.prio = 1; c.title = J(s, "name"); c.dur = JN(s, "duration") / 1000;
         if (s.contains("artists")) for (auto& a : s["artists"]) { if (!c.artist.empty()) c.artist += L", "; c.artist += J(a, "name"); }
-        c.nt = Norm(c.title); c.na = Norm(c.artist);
+        c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
         songs.push_back({Score(c, j, j.dur), {c, s.value("id", 0LL)}});
     }
     std::stable_sort(songs.begin(), songs.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -744,7 +807,7 @@ void ProvKugou(Job& j) {
         k.c.src = L"kugou"; k.c.prio = 2; k.c.title = J(x, "song"); k.c.artist = J(x, "singer"); k.c.dur = JN(x, "duration") / 1000;
         k.id = J(x, "id"); k.key = J(x, "accesskey");
         if (k.id.empty() || k.key.empty()) continue;
-        k.c.nt = Norm(k.c.title); k.c.na = Norm(k.c.artist);
+        k.c.nt = Norm(k.c.title); k.c.na = Norm(k.c.artist); k.c.ver = VersionOf(k.c.title);
         k.score = Score(k.c, j, j.dur);
         cs.push_back(k);
     }
@@ -786,7 +849,7 @@ void ProvQQ(Job& j) {
     std::vector<std::pair<double, std::pair<Cand, std::wstring>>> songs;
     for (auto& s : r["data"]["song"]["itemlist"]) {
         Cand c; c.src = L"qq"; c.prio = 3; c.title = J(s, "name"); c.artist = J(s, "singer");
-        c.nt = Norm(c.title); c.na = Norm(c.artist);
+        c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
         std::wstring mid = J(s, "mid");
         if (!mid.empty()) songs.push_back({Score(c, j, 0), {c, mid}});
     }
@@ -843,7 +906,7 @@ void ProvGenius(Job& j) {
             auto& x = h["result"];
             Cand c; c.src = L"genius"; c.prio = 4; c.title = J(x, "title");
             c.artist = x.contains("primary_artist") ? J(x["primary_artist"], "name") : J(x, "artist_names");
-            c.nt = Norm(c.title); c.na = Norm(c.artist);
+            c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
             double sc = std::max(Score(c, j, 0), [&] { Cand d = c; d.artist = J(x, "artist_names"); d.na = Norm(d.artist); return Score(d, j, 0); }());
             if (sc > bestS && x.contains("id") && x["id"].is_number_integer()) { bestS = sc; best = c; bestId = x["id"].get<long long>(); }
         }
@@ -1059,12 +1122,20 @@ std::mutex g_cacheMu;
 std::wstring g_cacheDir = L"*";   // "*" = default under %APPDATA%, empty = no cache
 
 const double kMissTtl = 3 * 3600, kEstTtl = 3 * 86400;
+// A saved miss is only trusted by the same set of sources that missed. Bump this whenever a provider is added or
+// a matching rule changes, so songs that were not found before are looked up again at once.
+const wchar_t* kSourceSet = L"sources-4";   // 4: version markers (slowed / remix ...) now steer the search and the ranking
+
+// Entries hold the ORIGINAL entry's lyrics and its own duration, never stretched times: whether they fit the track (as is,
+// scaled, or not at all) is decided again on every read with the duration the player reports now. Tracks that name a
+// version marker get their own file ("|v-1.0" in the key), so "Song - Slowed" and "Song" cannot hand each other's
+// entry over; the old unmarked keys keep working for plain tracks.
 
 std::wstring CachePath(const std::wstring& key) {
     std::wstring dir;
     { std::lock_guard<std::mutex> l(g_cacheMu); dir = g_cacheDir; }
     if (dir.empty()) return L"";
-    if (dir == L"*") dir = AppDataDir() + L"\\lyrics";
+    if (dir == L"*") { wchar_t o[MAX_PATH]; dir = GetEnvironmentVariableW(L"OVERCAST_LYRICS_CACHE", o, MAX_PATH) ? std::wstring(o) : AppDataDir() + L"\\lyrics"; }   // env: test runs use a cache of their own
     CreateDirectoryW(dir.c_str(), nullptr);
     uint32_t h = 2166136261u;
     for (wchar_t c : key) { h ^= c; h *= 16777619u; }
@@ -1096,7 +1167,8 @@ CacheHit CacheRead(const std::wstring& key) {
     double now = (double)time(nullptr);
     if (!f.empty() && f[0] == L"!none") {
         double at = f.size() > 1 ? _wtof(f[1].c_str()) : 0;
-        if (now - at < kMissTtl) { h.found = h.miss = true; }
+        bool sameSources = f.size() > 2 && f[2] == kSourceSet;
+        if (sameSources && now - at < kMissTtl) { h.found = h.miss = true; }
         return h;
     }
     if (nl == std::wstring::npos || f.empty()) return h;
@@ -1138,35 +1210,106 @@ void Publish(uint32_t track, Lyrics res, const std::wstring& status) {
     if (g_reqTrack != track) return;
     // an upgrade the display never saw the first version of is just the first result
     if (res.upgrade && !(g_doneTrack == track && g_takenThisTrack)) res.upgrade = false;
+    {
+        double a = -1, b = -1;
+        for (auto& l : res.lines) if (!l.inst && !l.text.empty()) { if (a < 0) a = l.t; b = l.t; }
+        LOG("lyrics deliver: %s | scale %.3f | %s | %s | %zu lines, first %.2f s, last %.2f s, duration %.1f s", Narrow(res.source).c_str(), res.scale,
+            res.estimated ? "ESTIMATED" : res.lines.empty() ? "none" : "timed", res.upgrade ? "upgrade" : "first", res.lines.size(), a, b, res.duration);
+    }
     if (g_doneTrack != track) g_takenThisTrack = false;
     g_result = std::move(res); g_doneTrack = track; g_ready = true; g_status = status;
 }
 
-Lyrics Build(const Cand& c, int revision, bool estimated = false) {
+// scale != 1: case A, a uniform speed change. EVERY time (lines, words; sections, breaks and the duration follow from them)
+// is multiplied; the cached/candidate data stays untouched.
+Lyrics Build(const Cand& c, int revision, bool estimated = false, double scale = 1) {
     Lyrics r;
-    r.lines = Prepare(c.raw, estimated);
+    std::vector<Raw> raw = c.raw;
+    if (scale != 1) for (auto& x : raw) { x.t *= scale; for (auto& w : x.wt) w *= scale; }
+    r.lines = Prepare(raw, estimated);
     r.estimated = estimated;
     r.wordSynced = c.word;
     r.source = c.src + (c.word ? L" · word-synced" : L"");
-    r.duration = c.dur;
+    if (scale != 1) { wchar_t b[48]; swprintf_s(b, L" · stretched x%.2f", scale); r.source += b; }
+    r.scale = scale;
+    r.duration = c.dur * scale;
     r.revision = revision;
     r.upgrade = revision > 0;
     r.matchTitle = c.title; r.matchArtist = c.artist;
     return r;
 }
 
-struct Pick { CandP c; double rank = 0; };
+// tier 0: the timing fits the track as it is. 1: it fits after one uniform speed factor (case A, `scale`). 2: another
+// arrangement of the song (case B): the words are right, the timing is not, so it is delivered untimed (estimated).
+struct Pick { CandP c; double rank = 0; int tier = -1; double scale = 1; };
+
+// Does an entry's timing belong to a track this long? Lyrics are synced to one recording, and the duration is the only
+// thing we know about the track's. LRCLIB matches within 2 s; remasters and album versions are a few seconds off and
+// are fine; beyond max(10 s, 3 %) the intro/outro/cut almost surely differs (a title that names an arrangement the entry
+// does not: 6 s). Unknown durations (entry 0, QQ) cannot be judged by the clock, but lines past the track's end can.
+// A music video runs longer than the song (intro, skit): tolerated, as DurTerm always did.
+// lenient: an unmarked track LONGER than the entry by (tol .. 30 s] still counts (browser uploads and local files with a
+// silent tail keep the right timing from the start), but ranks below every entry that fits normally.
+bool Fits(const Job& j, const Cand& c, double dur, bool* lenient = nullptr) {
+    if (lenient) *lenient = false;
+    if (dur <= 0) return true;
+    if (c.dur > 0) {
+        double d = dur - c.dur, tol = std::max(10.0, dur * 0.03);
+        if (j.ver.arr && !(c.ver.arr & j.ver.arr)) tol *= 0.6;
+        if (!(j.video && d > 0 && d < 100) && std::fabs(d) > tol) {
+            if (!(!j.ver.speed && !j.ver.arr && d > tol && d <= 30)) return false;
+            if (lenient) *lenient = true;
+        }
+    }
+    return !(c.raw.size() >= 4 && c.lastT > dur + 3);
+}
+
+// Case A: the factor (track / entry duration) when the track is plausibly the entry played faster or slower, else 0.
+// Evidence 1: the title says slowed / sped up / nightcore and the direction agrees with the durations (slower = longer),
+//   factor within 0.65-0.95 (faster) or 1.05-1.5 (slower): beyond that it is another song, not a speed change.
+// Evidence 2 (no marker at all, so only ever a SPEED-UP): nothing fits (tiers sort that out), title and artist match exactly
+//   (not "similar"), no arrangement marker (a "Remix" is not a speed change), the original's own last line overruns the
+//   track by > 3 s (its timing is provably impossible), and 1/factor is within 1 % of a canonical rate (x1.10 ... x1.50).
+//   Durations alone cannot tell a speed-up from a shorter edit, so this stays deliberately narrow: a slowed or odd ratio
+//   without a marker is treated as another version (case B), which only costs the timing, not shows wrong timing.
+// Both: enough lines, and the stretched last line must land inside the track and not in its first 60 %. That test is
+// the entry's own lastT / entry duration, so it only rules out lyrics that stop early.
+double SpeedRatio(const Job& j, const Cand& c, double dur) {
+    if (dur <= 0 || c.dur <= 0 || c.raw.size() < 6 || c.ver.speed) return 0;
+    double r = dur / c.dur, last = c.lastT * r;
+    if (last > dur + 2 || last < dur * 0.6) return 0;
+    if (j.ver.speed) return (j.ver.speed < 0 ? r >= 1.05 && r <= 1.5 : r >= 0.65 && r <= 0.95) ? r : 0;
+    if (j.ver.arr || j.na.empty() || c.even || r > 0.92 || r < 0.65) return 0;
+    if (c.lastT <= dur + 3) return 0;   // the original's last line would not even fit the track: its timing is provably wrong
+    double f = 1 / r;                   // a canonical speed-up rate (x1.1 ... x1.5) within 1 %
+    static const double rates[] = {1.10, 1.15, 1.20, 1.25, 1.30, 1.35, 1.40, 1.50};
+    if (std::none_of(std::begin(rates), std::end(rates), [&](double x) { return std::fabs(f / x - 1) <= 0.01; })) return 0;
+    return SimN(c.nt, j.nt) >= 1 && SimN(c.na, j.na) >= 0.8 ? r : 0;
+}
+
+Pick Eval(const Job& j, const CandP& c, double dur) {
+    Pick p; p.c = c;
+    double thr = Threshold(j), s = Score(*c, j, dur), s0 = Score(*c, j, 0);
+    bool len = false;
+    if (s > thr && Fits(j, *c, dur, &len)) { p.tier = 0; p.rank = s - Penalty(*c, dur) - (len ? 1.0 : 0); return p; }
+    if (dur <= 0) return p;
+    // the same song, but the timing does not fit: scaled (A), else another version (B). Without an artist the identity
+    // cannot be vouched for, so such an entry is dropped as it always was.
+    // Both need the identity to stand on title + artist alone (no duration bonus, no cross-script half credit: 4.2):
+    // a wrong song must not turn into "another version of the song".
+    if (!j.na.empty() && s0 > thr + 1.1) {
+        double r = SpeedRatio(j, *c, dur);
+        if (r > 0) { p.tier = 1; p.scale = r; p.rank = s0 + 0.8 - Penalty(*c, c->dur); return p; }
+        p.tier = 2; p.rank = s0 - Penalty(*c, 0);
+    }
+    return p;
+}
 
 std::vector<Pick> Rank(Job& j, double dur) {
     std::vector<CandP> cs;
     { std::lock_guard<std::mutex> l(j.mu); cs = j.cands; }
     std::vector<Pick> out;
-    double thr = Threshold(j);
-    for (auto& c : cs) {
-        double s = Score(*c, j, dur);
-        if (s <= thr) continue;
-        out.push_back({c, s - Penalty(*c, dur)});
-    }
+    for (auto& c : cs) { Pick p = Eval(j, c, dur); if (p.tier >= 0) out.push_back(p); }
     // title only, no artist: the artist most sources agree on is most likely the famous original, not a cover
     if (j.na.empty()) {
         std::map<std::wstring, int> votes;
@@ -1175,6 +1318,7 @@ std::vector<Pick> Rank(Job& j, double dur) {
     }
     // JS order: rank (to the nearest half point), then word-synced first, then source preference
     std::stable_sort(out.begin(), out.end(), [](const Pick& a, const Pick& b) {
+        if (a.tier != b.tier) return a.tier < b.tier;   // fits as is beats scaled beats "another version", whatever the scores
         double ra = std::round(a.rank * 2), rb = std::round(b.rank * 2);
         if (ra != rb) return ra > rb;
         if (a.c->word != b.c->word) return a.c->word;
@@ -1183,26 +1327,89 @@ std::vector<Pick> Rank(Job& j, double dur) {
     return out;
 }
 
+// The lyrics to show for a pick: as they are, stretched (tier 1), or, for another arrangement (tier 2), the same words
+// with guessed times and an honest source note: Lyrics::estimated makes the display show only the title card.
+Lyrics Make(const Job& j, const Pick& p, int revision, double dur) {
+    if (p.tier != 2) return Build(*p.c, revision, false, p.scale);
+    Cand e = *p.c;
+    std::wstring plain;
+    for (auto& x : e.raw) plain += x.text + L"\n";   // an empty text = an instrumental marker = a verse break
+    e.lrc = EstimateLrc(plain, dur); e.dur = dur; e.lf.clear();
+    Prep(e, j);
+    wchar_t note[96]; swprintf_s(note, L" · different version (%.0f s vs %.0f s)", p.c->dur, dur);   // lyrics entry vs track
+    Lyrics r;
+    if (e.raw.size() > 2) r = Build(e, revision, true);
+    r.estimated = true; r.revision = revision; r.upgrade = revision > 0; r.duration = dur;
+    r.matchTitle = p.c->title; r.matchArtist = p.c->artist;
+    r.source = p.c->src + note;
+    return r;
+}
+
 void Fetch(std::shared_ptr<Job> job) {
     Job& j = *job;
     const uint32_t track = j.track;
     struct Done { uint32_t t; ~Done() { std::lock_guard<std::mutex> l(g_mu); if (g_busyTrack == t) g_busyTrack = 0; } } done{track};
     auto setStatus = [&](const std::wstring& s) { std::lock_guard<std::mutex> l(g_mu); if (g_reqTrack == track) g_status = s; };
+    auto current = [&] { std::lock_guard<std::mutex> l(g_mu); return g_reqTrack == track; };
     std::wstring key = Norm(MainArtist(j.artist)) + L"|" + Norm(Clean(j.title));
+    // an altered version must not share its entry with the original (see kSourceSet)
+    if (j.ver.speed || j.ver.arr) key += L"|v" + std::to_wstring(j.ver.speed) + L"." + std::to_wstring(j.ver.arr);
 
-    // seen before: instant, no network
+    // The duration often arrives a moment after the title: take it from the media session. durPending = the session
+    // knows this track but has no duration for it yet, so one is worth waiting for (a few seconds at most).
+    bool durPending = j.lateDur;
+    double lastPoll = -1;
+    auto pollDur = [&](double now) {
+        if (j.dur > 0) { durPending = false; return; }
+        if (now - lastPoll < 0.15) return;
+        lastPoll = now;
+        NowPlaying np = media::Snapshot();
+        if (np.valid && np.trackId == track) { if (np.duration > 0) { j.dur = np.duration; durPending = false; } else durPending = true; }
+    };
+    auto waitDur = [&](double maxSec) {
+        double t0 = NowSeconds();
+        for (;;) {
+            pollDur(NowSeconds() - j.t0);
+            if (j.dur > 0 || !durPending || NowSeconds() - t0 >= maxSec || !current()) return;
+            Sleep(30);
+        }
+    };
+
+    // seen before: instant, no network. The entry is the original's lyrics with its own duration; whether it fits THIS
+    // track (as is / stretched / another version) is decided now, with the duration known now, exactly like a fresh result.
     CacheHit hit = CacheRead(key);
     if (hit.found) {
         if (hit.miss) { Publish(track, Lyrics{}, L"no synced lyrics · saved"); return; }
-        Cand c; c.src = hit.src; c.lrc = hit.lrc; c.dur = hit.dur; c.title = hit.title; c.artist = hit.artist;
+        Cand c; c.src = hit.src; c.lrc = hit.lrc; c.dur = hit.dur;
+        c.title = hit.title.empty() ? j.title : hit.title; c.artist = hit.title.empty() ? j.artist : hit.artist;   // entries of the first format carry no names
+        c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
         Prep(c, j);
-        if (c.raw.size() > 2) {
-            Lyrics r = Build(c, 0, hit.estimated);
-            r.estimated = hit.estimated;
-            r.source = c.src + (c.word ? L" · word-synced" : hit.estimated ? L" · plain · estimated timing" : L"") + L" · saved";
+        if (c.raw.size() > 2 && hit.estimated) {
+            Lyrics r = Build(c, 0, true);
+            r.estimated = true;
+            r.source = c.src + L" · plain · estimated timing · saved";
             std::wstring st = r.source;
             Publish(track, std::move(r), st);
             return;
+        }
+        if (c.raw.size() > 2) {
+            auto cp = std::make_shared<Cand>(std::move(c));
+            pollDur(0);
+            if (j.ver.speed || j.ver.arr) waitDur(1.5);   // a marked version: do not flash the original's timing first
+            Pick p = Eval(j, cp, j.dur);
+            if (p.tier >= 0) {
+                auto show = [&](const Pick& q, int rev) {
+                    if (q.tier < 0) { Lyrics w; w.upgrade = true; w.revision = 1; Publish(track, std::move(w), L"no synced lyrics · other version"); return; }   // withdrawn
+                    Lyrics r = Make(j, q, rev, j.dur);
+                    r.source += L" · saved";
+                    std::wstring st = r.source;
+                    Publish(track, std::move(r), st);
+                };
+                show(p, 0);
+                waitDur(3);   // shown before the duration was known: check it again when it arrives
+                if (j.dur > 0) { Pick q = Eval(j, cp, j.dur); if (q.tier != p.tier || std::fabs(q.scale - p.scale) > 1e-6) { LOG("lyrics: cached entry re-checked with the duration: tier %d -> %d", p.tier, q.tier); show(q, 1); } }
+                return;
+            }
         }
     }
     setStatus(L"finding lyrics…");
@@ -1221,6 +1428,7 @@ void Fetch(std::shared_ptr<Job> job) {
     };
     if (!getenv("OVERCAST_LYRICS_PLAIN_ONLY")) {   // test hook: exercise the estimated-timing fallback
         for (auto& p : LrclibPaths(j)) launch(L"lrclib", [p](Job& jj) { LrclibQuery(jj, p); });
+        if (const char* xq = getenv("OVERCAST_LYRICS_EXTRA_QUERY")) { std::wstring p = L"search?q=" + Enc(Widen(xq)); launch(L"lrclib", [p](Job& jj) { LrclibQuery(jj, p); }); }   // test hook: also pull in a family of entries
         launch(L"netease", ProvNetease);
         launch(L"kugou", ProvKugou);
         launch(L"qq", ProvQQ);
@@ -1245,8 +1453,17 @@ void Fetch(std::shared_ptr<Job> job) {
     CandP cur, plainShown;
     Cand estCand;                 // the estimated-timing lyrics actually shown (for the cache)
     bool upgraded = false, verdict = false, looseLaunched = false, instrumental = false;
-    double firstSeen = -1, lastPoll = -1;
+    int curTier = 0; double curScale = 1;   // what was delivered for `cur`: as is / stretched / another version
+    double firstSeen = -1;
     int lastChanges = -1;
+    auto deliver = [&](const Pick& p, int rev, double dur, const char* why) {
+        cur = p.c; curTier = p.tier; curScale = p.scale;
+        Lyrics r = Make(j, p, rev, dur);
+        LOG("lyrics pick (%s): %s '%s' / '%s' entry %.0f s, track %.0f s -> tier %d%s scale %.3f rank %.2f", why, Narrow(p.c->src).c_str(), Narrow(p.c->title).c_str(), Narrow(p.c->artist).c_str(),
+            p.c->dur, dur, p.tier, p.tier == 0 ? " (fits)" : p.tier == 1 ? " (stretched)" : " (different version)", p.scale, p.rank);
+        std::wstring st = r.source;
+        Publish(track, std::move(r), st);
+    };
     double lastDur = -1;
     std::vector<Pick> ranked;
     for (;;) {
@@ -1264,46 +1481,46 @@ void Fetch(std::shared_ptr<Job> job) {
             if (g_reqTrack != track) { j.cancel = true; return; }
         }
         double now = NowSeconds() - j.t0;
-        // the duration often arrives a moment after the title: take it from the media session
-        if (j.dur <= 0 && now - lastPoll > 0.15) {
-            lastPoll = now;
-            NowPlaying np = media::Snapshot();
-            if (np.valid && np.trackId == track && np.duration > 0) j.dur = np.duration;
-        }
+        pollDur(now);
         double dur = j.dur;
         if (changes != lastChanges || dur != lastDur) { ranked = Rank(j, dur); lastChanges = changes; lastDur = dur; }
         const Pick* best = ranked.empty() ? nullptr : &ranked[0];
-        if (!cur && best) {
-            if (firstSeen < 0) firstSeen = now;
+        // a title that names a version (slowed, remix ...) while the duration is still on its way: the first result
+        // would be judged without it, so it waits (at most 1.5 s) rather than flash the original's timing
+        bool hold = dur <= 0 && durPending && (j.ver.speed || j.ver.arr) && now < 1.5;
+        if (!cur && best && firstSeen < 0) firstSeen = now;
+        if (!cur && best && !hold) {
             // clearly the right song: show it now, word-synced or not (a word-timed version that turns up later
             // comes as the one upgrade). A doubtful match gets half a second for something better to arrive.
-            bool confident = best->rank >= 4.4;
-            if (confident || now - firstSeen >= 0.5 || syncedDone) {
-                cur = best->c;
-                Lyrics r = Build(*cur, 0);
-                std::wstring st = r.source;
-                Publish(track, std::move(r), st);
-            }
-        } else if (cur && !upgraded && best && best->c != cur) {
-            double curRank = -100;
-            for (auto& p : ranked) if (p.c == cur) { curRank = p.rank; break; }
-            bool better = (best->c->word && !cur->word && best->rank >= curRank - 0.5) || best->rank >= curRank + 1.5;
-            if (better) {
-                upgraded = true;
-                cur = best->c;
-                Lyrics r = Build(*cur, 1);
-                std::wstring st = r.source;
-                Publish(track, std::move(r), st);
+            bool confident = best->tier == 0 && best->rank >= 4.4;   // a stretched / "another version" verdict waits for a fitting entry to turn up
+            if (confident || now - firstSeen >= 0.5 || syncedDone) deliver(*best, 0, dur, "first");
+        } else if (cur) {
+            const Pick* mine = nullptr;
+            for (auto& p : ranked) if (p.c == cur) { mine = &p; break; }
+            // The duration arrived after the result went out and shows it is not what was delivered (original timing
+            // for a slowed track, ...): replace it, whatever the upgrade budget. Also when a fitting entry turns up
+            // after one that did not fit.
+            bool stale = !mine || mine->tier != curTier || std::fabs(mine->scale - curScale) > 1e-6;
+            bool tierUp = best && mine && best->c != cur && best->tier < mine->tier;
+            bool better = false;
+            if (best && best->c != cur && !upgraded && mine) better = (best->c->word && !cur->word && best->rank >= mine->rank - 0.5) || best->rank >= mine->rank + 1.5;
+            if (!best && !mine) {   // nothing left that fits at all: take the lyrics back
+                cur.reset();
+                Lyrics w; w.upgrade = true; w.revision = 1;
+                Publish(track, std::move(w), L"no synced lyrics · other version");
+            } else if (best && (stale || tierUp || better)) {
+                if (!stale && !tierUp) upgraded = true;
+                deliver(*best, 1, dur, stale ? "duration" : tierUp ? "fits" : "better");
             }
         }
-        if (!cur && syncedDone && !looseLaunched && !j.na.empty() && !getenv("OVERCAST_LYRICS_PLAIN_ONLY")) {
+        if (!cur && !hold && syncedDone && !looseLaunched && !j.na.empty() && !getenv("OVERCAST_LYRICS_PLAIN_ONLY")) {
             // nothing synced under the full name: one looser LRCLIB pass by title alone, artist matched fuzzily
             looseLaunched = true;
             std::wstring path = L"search?q=" + Enc(Clean(j.title));
             launch(L"lrclib", [path](Job& jj) { LrclibQuery(jj, path); });
             continue;
         }
-        if (!cur && syncedDone && !plainShown && !instrumental) {
+        if (!cur && !hold && syncedDone && !plainShown && !instrumental) {
             // the synced sources are through: the verdict goes out now, the plain-text sources never hold it up
             double ps;
             CandP bp = bestPlain(dur, ps);
@@ -1331,10 +1548,16 @@ void Fetch(std::shared_ptr<Job> job) {
             }
         }
         // nothing can beat a word-synced exact match by the upgrade margin: stop early
-        if (cur && cur->word && !ranked.empty() && ranked[0].c == cur && ranked[0].rank >= 5.0) break;
-        if (allDone || (cur && syncedDone) || plainShown || instrumental || now > 10) break;
+        // ...but not while the duration is still to come: it may show that what went out is another version
+        bool waitDur = (cur || hold) && dur <= 0 && durPending && now < 3.0;
+        if (waitDur && allDone) Sleep(20);   // the wait above returns at once when nothing is running any more
+        if (!waitDur && cur && cur->word && !ranked.empty() && ranked[0].c == cur && ranked[0].tier == curTier && ranked[0].rank >= 5.0) break;
+        if (now > 10 || (!waitDur && (allDone || (cur && syncedDone) || plainShown || instrumental))) break;
     }
     j.cancel = true;   // stragglers stop before their next request
+    if (getenv("OVERCAST_LYRICS_DEBUG"))
+        for (auto& p : ranked) LOG("lyrics cand: tier %d rank %.2f scale %.3f | %s '%s' / '%s' | %.0f s, last line %.1f s, %zu lines%s", p.tier, p.rank, p.scale, Narrow(p.c->src).c_str(),
+            Narrow(p.c->title).c_str(), Narrow(p.c->artist).c_str(), p.c->dur, p.c->lastT, p.c->raw.size(), p.c->word ? ", word" : "");
     {
         std::lock_guard<std::mutex> l(g_mu);
         if (g_reqTrack != track) return;
@@ -1348,7 +1571,7 @@ void Fetch(std::shared_ptr<Job> job) {
     } else {
         if (verdict) setStatus(L"no synced lyrics");
         else Publish(track, Lyrics{}, L"no synced lyrics");
-        CacheWrite(key, L"!none|" + std::to_wstring((long long)time(nullptr)), L"");
+        CacheWrite(key, L"!none|" + std::to_wstring((long long)time(nullptr)) + L"|" + kSourceSet, L"");
     }
 }
 
@@ -1442,7 +1665,14 @@ void Request(uint32_t trackId, const std::wstring& title, const std::wstring& ar
     job->title = t; job->artist = a;
     job->nt = Norm(Clean(t)); job->na = Norm(MainArtist(a));
     job->nraw = Norm(title); job->ntRaw = Norm(Clean(title));
+    job->ver = VersionOf(title);   // from the raw title: FixMeta and Clean() cut the marker off
+    static const std::wregex vid(L"official\\s*(?:music\\s*)?video|music\\s*video|lyrics?\\s*video|\\bm/?v\\b|visuali[sz]er", std::regex::icase);
+    job->video = std::regex_search(title, vid);
     job->dur = duration;
+    if (getenv("OVERCAST_LYRICS_LATE_DUR") && duration > 0) {   // test hook: the duration arrives N ms after the request, as from a media session
+        job->dur = 0; job->lateDur = true;
+        std::thread([trackId, duration, ms = atoi(getenv("OVERCAST_LYRICS_LATE_DUR"))] { Sleep(ms); SetDuration(trackId, duration); }).detach();
+    }
     job->t0 = NowSeconds();
     {
         std::lock_guard<std::mutex> l(g_mu);

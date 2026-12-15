@@ -15,11 +15,20 @@ target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 add_executable(overcast WIN32
   src/main.cpp src/gpu.cpp src/capture.cpp src/tracker.cpp src/weather.cpp
   src/overlay.cpp src/glass_sim.cpp src/settings.cpp src/ui.cpp src/audio.cpp src/snapshot.cpp
-  src/media.cpp src/lyrics.cpp src/analyzer.cpp src/textfx.cpp src/kinetic.cpp src/kinetic_demo.cpp src/kinetic_post.cpp src/kinetic_style.cpp src/sync.cpp third_party/miniz/miniz.c
+  src/media.cpp src/lyrics.cpp src/analyzer.cpp src/beat.cpp src/textfx.cpp src/kinetic.cpp src/kinetic_demo.cpp src/kinetic_post.cpp src/kinetic_style.cpp src/sync.cpp third_party/miniz/miniz.c
   src/lyric_sfx.cpp)
 target_include_directories(overcast PRIVATE src third_party third_party/miniaudio)
+# A development build looks for shaders and sounds in the source tree first (live shader editing). A build for
+# distribution (-DOVERCAST_DIST=ON) must not carry the builder's folder names: it only looks next to the exe.
+option(OVERCAST_DIST "Build for distribution: no local paths in the binary" OFF)
+if(OVERCAST_DIST)
+  set(OVERCAST_SOURCE_DIR_DEF "?")   # never an existing path
+  target_link_options(overcast PRIVATE /PDBALTPATH:overcast.pdb)
+else()
+  set(OVERCAST_SOURCE_DIR_DEF "${CMAKE_SOURCE_DIR}")
+endif()
 target_compile_definitions(overcast PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
-  OVERCAST_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+  OVERCAST_SOURCE_DIR="${OVERCAST_SOURCE_DIR_DEF}")
 target_compile_options(overcast PRIVATE /Zi /W3 /utf-8 /EHsc /permissive- /await:strict /bigobj)
 target_link_libraries(overcast PRIVATE imgui d3d11 dxgi dcomp d3dcompiler dwmapi shcore
   windowscodecs d2d1 dwrite dxguid winhttp windowsapp ole32 uuid shell32 user32 gdi32 advapi32)
