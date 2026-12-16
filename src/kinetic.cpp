@@ -1128,7 +1128,15 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     // previous lines leave
     int exit = tr == TPan || tr == TWhip ? XSlide : tr == TPush ? XPush : tr == TCut ? XCut : XDissolve;
     float exDur = exit == XSlide ? 0.8f : exit == XPush ? 0.36f : exit == XCut ? 0.01f : fast ? 0.2f : 0.3f;
-    double exAt = exit == XCut ? firstWord : now;
+    // the line switches ~0.4 s before its first word is sung, so the previous line's last word may still be
+    // sounding: let it finish (never past the new line's first word) before the old line leaves
+    double hold = 0;
+    if (exit != XCut && !est && kind == 0) {
+        for (auto& o : S.lines) if (o.retireAt > 1e17 && !o.isTitle && !o.isBreak && !o.kind)
+            for (auto& it : o.items) if (it.role != RLabel && it.alpha > 0) hold = std::max(hold, it.tEnd - now);
+        hold = std::clamp(std::min(hold, firstWord - now), 0.0, 0.45);
+    }
+    double exAt = exit == XCut ? firstWord : now + hold;
     if (k == KChorus && exit == XDissolve && chaos > 0.5f) exit = XFall;
     // carry: the previous line's hero, sung again in this line, travels to its new place and stays lit
     if (g_set.carry && !est && kind == 0 && tr != TCut) {
@@ -1156,9 +1164,9 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     if (tr == TCut && dropLine) { S.dropAt = firstWord; }
 
     // --- entrances
-    c.enterAt = now + (exit == XDissolve || exit == XFall ? exDur * 0.7 : exit == XPush ? 0.12 : 0.05);
+    c.enterAt = now + hold + (exit == XDissolve || exit == XFall ? exDur * 0.7 : exit == XPush ? 0.12 : 0.05);
     if (exit == XCut) c.enterAt = exAt;
-    if (exit == XSlide) c.enterAt = now + mdur * 0.55;   // new words arrive as the camera settles, not at full speed
+    if (exit == XSlide) c.enterAt = now + hold + mdur * 0.55;   // new words arrive as the camera settles, not at full speed
     // a spin-in, a zoom or a letter wave for the whole line: more often the more energy and variety there are, never on
     // calm styles (their entrances are all fades), and the same one rarely twice running (and a plain line after a
     // plain line is more likely to switch)
@@ -1373,7 +1381,7 @@ Pal StylePal(const LyricSettings& set) {
     switch (St().pal) {
     case kstyle::PalAccent: p.a = col(h1, 0.8f * k, 1); p.b = col(h1 + 0.04f, 0.55f * k, 1); break;
     case kstyle::PalMono: p.a = col(h1, 0.06f, 1); p.b = col(h1, 0.12f, 0.9f); p.paper = col(h1, 0.03f, 0.95f); break;
-    case kstyle::PalRed: p.a = col(0.995f, 0.92f, 1); p.b = col(0.0f, 0.0f, 1); p.paper = col(0, 0, 0.97f); break;
+    case kstyle::PalRed: p.a = set.autoAccent && S.artP.valid && S.artP.sat >= 0.08f ? col(h1, 0.9f, 1) : col(0.995f, 0.92f, 1); p.b = col(0.0f, 0.0f, 1); p.paper = col(0, 0, 0.97f); break;
     case kstyle::PalWarm: p.a = col(HueToward(h1, 0.07f, 0.65f), 0.75f * k, 1); p.b = col(HueToward(h2, 0.97f, 0.5f), 0.5f * k, 1); p.paper = Lin(C3{1, 0.93f, 0.82f}); break;
     case kstyle::PalCold: p.a = col(HueToward(h1, 0.58f, 0.7f), 0.45f * k, 1); p.b = col(0.5f, 0.3f * k, 1); p.paper = Lin(C3{0.9f, 0.95f, 1}); break;
     case kstyle::PalPhosphor: { float ph = S.artP.warm > 0.15f ? 0.1f : 0.36f; p.a = col(ph, 0.85f * k, 1); p.b = col(ph, 0.5f * k, 1); p.paper = Mix(Lin(C3{1, 1, 1}), p.a, 0.45f); } break;

@@ -109,11 +109,15 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
     // every 0.4 s for 8 s after a change, ignore the old song's cover while the new one is on its way, then
     // keep checking every 5 s for late updates. The id follows the picture's bytes, not the track.
     static std::vector<uint8_t> oldCover;
+    static std::wstring oldAlbum;
+    static bool sameAlbum = false;
     static double changedAt = -1, nextRead = 0;
     static uint32_t coverHash = 0;
     if (np.trackId != g_coverTrack) {
         g_coverTrack = np.trackId;
         oldCover = np.art;
+        sameAlbum = !np.album.empty() && np.album == oldAlbum;   // same album: the old cover is the right one, not stale
+        oldAlbum = np.album;
         np.art.clear();
         coverHash = 0;
         np.artId = Hash(key) * 2654435761u;   // a new id: the display drops the old cover at once
@@ -134,7 +138,7 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
                 }
             }
         } catch (...) {}
-        bool stale = !bytes.empty() && bytes == oldCover && now - changedAt < 6;   // still the last song's cover
+        bool stale = !bytes.empty() && !sameAlbum && bytes == oldCover && now - changedAt < 6;   // still the last song's cover
         if (!bytes.empty() && !stale) {
             uint32_t h = 2166136261u;
             for (size_t i = 0; i < bytes.size(); i += 7) { h ^= bytes[i]; h *= 16777619u; }
