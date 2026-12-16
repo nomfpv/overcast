@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(overcast LANGUAGES C CXX)
+project(overcast VERSION 1.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,7 @@ add_executable(overcast WIN32
   src/main.cpp src/gpu.cpp src/capture.cpp src/tracker.cpp src/weather.cpp
   src/overlay.cpp src/glass_sim.cpp src/settings.cpp src/ui.cpp src/audio.cpp src/snapshot.cpp
   src/media.cpp src/lyrics.cpp src/analyzer.cpp src/beat.cpp src/textfx.cpp src/kinetic.cpp src/kinetic_demo.cpp src/kinetic_post.cpp src/kinetic_style.cpp src/sync.cpp third_party/miniz/miniz.c
-  src/lyric_sfx.cpp)
+  src/lyric_sfx.cpp res/overcast.rc)
 target_include_directories(overcast PRIVATE src third_party third_party/miniaudio)
 # A development build looks for shaders and sounds in the source tree first (live shader editing). A build for
 # distribution (-DOVERCAST_DIST=ON) must not carry the builder's folder names: it only looks next to the exe.
@@ -28,12 +28,18 @@ else()
   set(OVERCAST_SOURCE_DIR_DEF "${CMAKE_SOURCE_DIR}")
 endif()
 target_compile_definitions(overcast PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
-  OVERCAST_SOURCE_DIR="${OVERCAST_SOURCE_DIR_DEF}")
+  OVERCAST_SOURCE_DIR="${OVERCAST_SOURCE_DIR_DEF}"
+  OVERCAST_VER_MAJOR=${PROJECT_VERSION_MAJOR} OVERCAST_VER_MINOR=${PROJECT_VERSION_MINOR} OVERCAST_VER_PATCH=${PROJECT_VERSION_PATCH}
+  OVERCAST_VERSION="${PROJECT_VERSION}")
 target_compile_options(overcast PRIVATE /Zi /W3 /utf-8 /EHsc /permissive- /await:strict /bigobj)
 target_link_libraries(overcast PRIVATE imgui d3d11 dxgi dcomp d3dcompiler dwmapi shcore
-  windowscodecs d2d1 dwrite dxguid winhttp windowsapp ole32 uuid shell32 user32 gdi32 advapi32)
+  windowscodecs d2d1 dwrite dxguid winhttp windowsapp ole32 uuid shell32 user32 gdi32 advapi32 wtsapi32)
 
 add_custom_command(TARGET overcast POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:overcast>/shaders)
 
 target_link_options(overcast PRIVATE /DEBUG)
+
+# the resource compiler's dependency scan misses the pictures the .rc embeds: rebuild it when they change
+set_source_files_properties(res/overcast.rc PROPERTIES OBJECT_DEPENDS
+  "${CMAKE_SOURCE_DIR}/res/overcast.ico;${CMAKE_SOURCE_DIR}/res/overcast_32.png")

@@ -103,11 +103,13 @@ The animations are short clips that loop with a jump. They are webp files; if yo
 
 ## Install
 
-1. Download the zip from the [Releases page](https://github.com/nomfpv/overcast/releases).
-2. Unzip it anywhere and run `overcast.exe`.
-3. The exe is not code-signed, so Windows SmartScreen may warn about an unknown publisher. If you trust the download, choose "More info", then "Run anyway".
+1. Download `overcast-<version>-setup.exe` from the [Releases page](https://github.com/nomfpv/overcast/releases).
+2. Run it. It installs for your user account only (no administrator prompt) into `%LOCALAPPDATA%\Programs\overcast`, adds overcast to the Start menu, and can add a desktop shortcut and start overcast when you sign in.
+3. The setup is not code-signed, so Windows SmartScreen may warn about an unknown publisher. If you trust the download, choose "More info", then "Run anyway".
 
-Settings open on the first run. There is no installer. overcast keeps its data in `%APPDATA%\overcast`; the only other thing it can change is the "start with Windows" entry, if you switch that on.
+Settings open on the first run. To remove overcast, use Settings > Apps > Installed apps; it asks whether to keep your settings too. overcast keeps its data in `%APPDATA%\overcast`; the only other thing it can change is the "start with Windows" entry, if you switch that on.
+
+No installer wanted? `overcast-<version>-portable.zip` holds the same files: unzip it anywhere and run `overcast.exe`.
 
 ## Using it
 
@@ -158,6 +160,8 @@ cd overcast
 ```
 
 `build.ps1` finds the newest Visual Studio with `vswhere`, configures with CMake and Ninja, and builds `build\Release\overcast.exe`. The shaders are copied next to the exe after the build. A development build also looks for shaders and `sounds` in the source tree, so shaders can be edited live. For a build that carries no local paths use `-DOVERCAST_DIST=ON` when configuring.
+
+`tools/make-installer.ps1` makes such a build and packs it into `build\package\overcast-<version>-setup.exe` (with [Inno Setup 6](https://jrsoftware.org/isinfo.php): `winget install JRSoftware.InnoSetup`) and a portable zip. The version comes from `project()` in `CMakeLists.txt`. The app icon is pixel art made by `tools/icon/make-icon-pixel.py` (Pillow).
 
 Display faces for the lyric styles are picked from the fonts installed on the PC, each with a fallback; no fonts are shipped.
 

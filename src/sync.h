@@ -12,6 +12,8 @@ void Update(const Lyrics& ly, uint32_t trackId, const NowPlaying& np, double now
 double Offset();
 // 0..1: how sure the current offset is (0 = no lock yet).
 float Confidence();
+// Forget what was learned for the playing song (also on disk) and start listening for the vocals from scratch.
+void Resync();
 // Offline harness: "--sync-test <audio> <lrc | artist|title> [--inject S | --sweep] [--browser | --both] ...".
 // Returns -1 when the command line asks for no test, else the exit code.
 int RunTest(int argc, wchar_t** argv);

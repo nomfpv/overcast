@@ -174,17 +174,17 @@ bool DesktopCapture::Update() {
             D3D11_TEXTURE2D_DESC cd = fd;
             cd.BindFlags = D3D11_BIND_SHADER_RESOURCE; cd.MiscFlags = 0; cd.CPUAccessFlags = 0; cd.Usage = D3D11_USAGE_DEFAULT;
             cd.MipLevels = 1; cd.ArraySize = 1;
-            static ComPtr<ID3D11Texture2D> staging; static D3D11_TEXTURE2D_DESC sd{};
-            static ComPtr<ID3D11ShaderResourceView> stagingSrv;
-            if (!staging || sd.Width != cd.Width || sd.Height != cd.Height || sd.Format != cd.Format) {
-                staging.Reset(); stagingSrv.Reset();
-                g_gpu.device->CreateTexture2D(&cd, nullptr, &staging);
-                g_gpu.device->CreateShaderResourceView(staging.Get(), nullptr, &stagingSrv);
+            auto& sd = stagingDesc_;
+            if (!staging_ || sd.Width != cd.Width || sd.Height != cd.Height || sd.Format != cd.Format) {
+                staging_.Reset(); stagingSrv_.Reset();
+                g_gpu.device->CreateTexture2D(&cd, nullptr, &staging_);
+                if (staging_) g_gpu.device->CreateShaderResourceView(staging_.Get(), nullptr, &stagingSrv_);
                 sd = cd;
             }
-            ctx->CopyResource(staging.Get(), frame.Get());
-            static ComPtr<ID3D11Buffer> cb;
-            if (!cb) MakeConstant(16, cb);
+            if (!stagingSrv_) { dup_->ReleaseFrame(); return false; }
+            ctx->CopyResource(staging_.Get(), frame.Get());
+            if (!sdrCb_) MakeConstant(16, sdrCb_);
+            auto& cb = sdrCb_;
             float c[4] = {g_captureSdrScale, 0, 0, 0};
             Upload(cb.Get(), c, sizeof c);
             D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
@@ -195,7 +195,7 @@ bool DesktopCapture::Update() {
             ctx->IASetInputLayout(nullptr);
             ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
             ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", "PS_SrgbToLinear"), nullptr, 0);
-            ctx->PSSetShaderResources(0, 1, stagingSrv.GetAddressOf());
+            ctx->PSSetShaderResources(0, 1, stagingSrv_.GetAddressOf());
             ctx->PSSetSamplers(0, 1, g_gpu.pointClamp.GetAddressOf());
             ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
             ctx->Draw(3, 0);
@@ -210,4 +210,7 @@ bool DesktopCapture::Update() {
     return changed;
 }
 
-void DesktopCapture::Release() { dup_.Reset(); tex.Reset(); srv.Reset(); rtv_.Reset(); available = false; }
+void DesktopCapture::Release() {
+    dup_.Reset(); tex.Reset(); srv.Reset(); rtv_.Reset(); raw_.Reset(); rawSrv_.Reset(); staging_.Reset(); stagingSrv_.Reset();
+    available = false;
+}

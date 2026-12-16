@@ -7,9 +7,12 @@ namespace ui {
 bool Init();
 void Show();
 void Toggle();
+// The quick panel above the tray icon (left-click); closes itself when it loses focus.
+void ToggleFlyout(HWND trayWnd, UINT trayId);
+bool FlyoutVisible();
 bool Visible();
 void Render(Settings& s, bool& changed, float fps, bool& paused);
-HICON AppIcon(int size);   // drawn in code
+HICON AppIcon(int size);   // the icon built into the exe
 HWND Window();
 // True once after the user moved a weather slider or viewability: those apply at once instead of rolling in.
 bool TakeHandEdit();
