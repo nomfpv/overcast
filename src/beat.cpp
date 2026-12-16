@@ -28,9 +28,9 @@ void Tracker::Init(uint32_t r, FftFn f) {
     kMax = std::min(N / 2 - 1, (int)(14000.0 * N / r));
     double hz = (double)r / N;
     static const double fe[6] = {30, 160, 420, 1500, 5000, 14000};
-    be[0] = std::max(1, (int)std::ceil(fe[0] / hz));
-    for (int j = 1; j < 5; j++) be[j] = std::max(be[j - 1] + 1, (int)std::ceil(fe[j] / hz));
-    be[5] = kMax + 1;
+    be[0] = std::clamp((int)std::ceil(fe[0] / hz), 1, std::max(1, kMax - 4));
+    for (int j = 1; j < 5; j++) be[j] = std::clamp(std::max(be[j - 1] + 1, (int)std::ceil(fe[j] / hz)), be[j - 1] + 1, std::max(be[j - 1] + 1, kMax - (4 - j)));
+    be[5] = std::max(be[4] + 1, kMax + 1);
     kHi0 = std::min(kMax, (int)std::ceil(4000.0 / hz));
     win.resize(N); for (int i = 0; i < N; i++) win[i] = 0.5f - 0.5f * std::cos(6.2831853f * i / (N - 1));
     fft.assign(N, {});

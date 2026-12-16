@@ -24,10 +24,20 @@ struct Params {
     float trail = 0;       // afterglow of the bright parts (a half-resolution feedback buffer); 0 = off
     float trailTau = 0.3f; // how long it lingers, seconds
     float dt = 1.0f / 60;  // frame time, so the afterglow fades at the same speed at any frame rate
+    float depth = 0;       // 3D letters: extrusion depth in layer pixels (0 = flat)
+    float boltFlash = 0;   // lightning illumination now, lights the bevel and the sides of 3D letters
+    float boltX = 0.5f;    // where the bolt is, across the layer (uv)
+    float flat[6][4] = {};  // 3D letters: uv rects (left, top, right, bottom) that stay flat (small text)
+    int flatN = 0;
+    float motion = 0;      // blur along the per-letter velocity layer (0 = off, 1 = full)
 };
 bool Prepare(ID3D11Texture2D* out);   // (re)creates the layers for this output; false = draw straight into `out`
+void Shutdown();
+void ClearOut();                      // clear output directly on empty frames (skips bloom/composite passes)
 ID2D1Bitmap1* Front();
 ID2D1Bitmap1* Back();                 // half resolution
+ID2D1Bitmap1* Vel();                   // half resolution: per-letter velocity (rg = 0.5 + v / 192 px per exposure, premultiplied by a)
+ID3D11ShaderResourceView* BloomSrv();  // quarter resolution bloom of the last Run, as light for the weather
 ID3D11ShaderResourceView* FrontSrv();  // the sharp letters alone (no shadow, bloom or back layer)
 void Run(const Params& p);            // layers -> out
 void TimerBegin();

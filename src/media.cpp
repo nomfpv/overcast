@@ -95,7 +95,7 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
     if (auto r = info.PlaybackRate()) in.rate = r.Value();
     in.end = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
     // The timeline is a snapshot taken at LastUpdatedTime; the clock extrapolates it to now while playing.
-    in.pos = std::chrono::duration<double>(tl.Position()).count();
+    in.pos = std::max(0.0, std::chrono::duration<double>(tl.Position() - tl.StartTime()).count());
     auto updated = tl.LastUpdatedTime();
     in.age = std::chrono::duration<double>(winrt::clock::now() - updated).count();
     in.stamp = std::chrono::duration<double>(updated.time_since_epoch()).count();
@@ -105,12 +105,10 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
     double now = in.now;
     const std::wstring& key = in.key;
     // Cover art. Players change the title first and the thumbnail a moment later (Spotify often up to a few
-    // seconds), so reading it once at the track change gets nothing or the previous song's cover. Re-read it
-    // every 0.4 s for 8 s after a change, ignore the old song's cover while the new one is on its way, then
-    // keep checking every 5 s for late updates. The id follows the picture's bytes, not the track.
-    static std::vector<uint8_t> oldCover;
+    // seconds), so re-read every 0.4 s for up to 8 s until a fresh cover arrives, then stop wasting IPC reads.
+    static std::shared_ptr<const std::vector<uint8_t>> oldCover;
     static std::wstring oldAlbum;
-    static bool sameAlbum = false;
+    static bool sameAlbum = false, gotFreshCover = false;
     static double changedAt = -1, nextRead = 0;
     static uint32_t coverHash = 0;
     if (np.trackId != g_coverTrack) {
@@ -118,36 +116,40 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
         oldCover = np.art;
         sameAlbum = !np.album.empty() && np.album == oldAlbum;   // same album: the old cover is the right one, not stale
         oldAlbum = np.album;
-        np.art.clear();
+        np.art.reset();
         coverHash = 0;
+        gotFreshCover = false;
         np.artId = Hash(key) * 2654435761u;   // a new id: the display drops the old cover at once
         changedAt = now;
         nextRead = now;
     }
+    // after a fresh cover, keep a slow re-read (5 s): a player may swap the cover in later; only a changed hash reloads it
     if (now >= nextRead) {
-        nextRead = now + (now - changedAt < 8 ? 0.4 : 5.0);
+        nextRead = now + (gotFreshCover ? 5.0 : now - changedAt < 8 ? 0.4 : 10.0);
         std::vector<uint8_t> bytes;
         try {
             if (auto thumb = props.Thumbnail()) {
                 auto stream = thumb.OpenReadAsync().get();
-                uint32_t size = (uint32_t)stream.Size();
-                if (size > 0 && size < 20 * 1024 * 1024) {
+                uint64_t rawSize = stream.Size();
+                if (rawSize > 0 && rawSize < 20ull * 1024 * 1024) {
+                    uint32_t size = (uint32_t)rawSize;
                     Buffer buf(size);
                     auto read = stream.ReadAsync(buf, size, InputStreamOptions::None).get();
                     bytes.assign(read.data(), read.data() + read.Length());
                 }
             }
         } catch (...) {}
-        bool stale = !bytes.empty() && !sameAlbum && bytes == oldCover && now - changedAt < 6;   // still the last song's cover
+        bool stale = !bytes.empty() && !sameAlbum && oldCover && bytes == *oldCover && now - changedAt < 6;
         if (!bytes.empty() && !stale) {
             uint32_t h = 2166136261u;
             for (size_t i = 0; i < bytes.size(); i += 7) { h ^= bytes[i]; h *= 16777619u; }
             h ^= (uint32_t)bytes.size();
             if (h != coverHash) {
                 coverHash = h;
-                np.art = std::move(bytes);
+                np.art = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
                 np.artId = h | 1;
-                LOG("media: cover %zu bytes (%.1f s after the track change)", np.art.size(), now - changedAt);
+                gotFreshCover = true;
+                LOG("media: cover %zu bytes (%.1f s after the track change)", np.art->size(), now - changedAt);
             }
         }
     }
@@ -195,8 +197,8 @@ void PlayerClock::Step(const ClockIn& in, NowPlaying& np) {
     // Players that floor the position to whole seconds: two different whole-second reports in a row. The truth is then
     // half a second later on average, and the spread is wide, so they are not mistaken for seeking.
     if (newStamp) {
-        bool whole = std::abs(in.pos - std::round(in.pos)) < 1e-3;
-        if (!whole) intStreak = 0; else if (in.pos != lastRaw) intStreak++;
+        bool whole = in.pos > 0.5 && std::abs(in.pos - std::round(in.pos)) < 1e-3;
+        if (!whole && in.pos > 0.5) intStreak = 0; else if (whole && in.pos != lastRaw) intStreak++;
         lastRaw = in.pos;
     }
     double got = in.pos + (np.playing ? age * rate : 0) + (intStreak >= 2 ? 0.5 : 0);   // the report, brought to now
@@ -204,7 +206,7 @@ void PlayerClock::Step(const ClockIn& in, NowPlaying& np) {
     if (in.key != lastKey) {
         lastKey = in.key;
         // players that publish the new track's position just before its title: that report is this track's
-        bool fresh = newStamp || (stamp > 0 && age < 2 && in.pos + age * rate < 4);
+        bool fresh = newStamp || (stamp > 0 && age < 0.8 && in.pos < 0.5);
         np.trackId = Hash(in.key);
         // the same length as the last track and not just reported: most likely still the last track's
         if (end > 1 && std::abs(end - prevDur) < 0.5 && now - durChangedAt > 2) { staleEnd = end; staleUntil = now + 3; np.duration = 0; }
@@ -276,6 +278,8 @@ void Start() {
             } catch (...) {
                 subs.Drop();
                 mgr = nullptr;   // the session service restarted; reconnect next time
+                std::lock_guard<std::mutex> l(g_mu);
+                g_np.playing = false;
             }
             WaitForSingleObject(g_evt, 100);   // a change event wakes it at once; 100 ms otherwise so seeks show up fast
         }
@@ -286,9 +290,8 @@ void Start() {
 
 NowPlaying Snapshot() {
     // test hook: OVERCAST_FAKE="artist|title|duration|startPosition" pretends a track is playing
-    static NowPlaying fake; static bool init = false, on = false;
-    if (!init) {
-        init = true;
+    static NowPlaying fake; static std::once_flag once; static bool on = false;
+    std::call_once(once, [] {
         wchar_t buf[512];
         if (GetEnvironmentVariableW(L"OVERCAST_FAKE", buf, 512)) {
             std::wstring v = buf; std::vector<std::wstring> f; size_t a = 0, b;
@@ -299,7 +302,7 @@ NowPlaying Snapshot() {
                 fake.playing = true; fake.valid = true; fake.trackId = 7777; fake.positionAt = NowSeconds(); on = true;
             }
         }
-    }
+    });
     if (on) return fake;
     std::lock_guard<std::mutex> l(g_mu);
     return g_np;
@@ -309,6 +312,7 @@ void Stop() {
     g_run = false;
     if (g_evt) SetEvent(g_evt);   // wake the thread so it exits now
     if (g_thread.joinable()) g_thread.join();
+    if (g_evt) { CloseHandle(g_evt); g_evt = nullptr; }
 }
 
 // ---------------------------------------------------------------- --media-test

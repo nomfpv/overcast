@@ -15,18 +15,28 @@ namespace {
 std::mutex g_preMu;
 std::unordered_map<std::string, ComPtr<ID3DBlob>> g_pre;
 std::atomic<int> g_preGen{0};
+std::thread g_preThread;
 ComPtr<ID3DBlob> TakePre(const std::string& key) {
     std::lock_guard<std::mutex> l(g_preMu);
     auto it = g_pre.find(key);
-    return it == g_pre.end() ? nullptr : it->second;
+    if (it == g_pre.end()) return nullptr;
+    ComPtr<ID3DBlob> blob = std::move(it->second);
+    g_pre.erase(it);   // free compiled bytecode once the GPU object is created
+    return blob;
+}
+void StopPrecompile() {
+    ++g_preGen;
+    if (g_preThread.joinable()) g_preThread.join();
+    std::lock_guard<std::mutex> l(g_preMu);
+    g_pre.clear();
 }
 }
 
 void Gpu::Precompile() {
+    StopPrecompile();
     int gen = ++g_preGen;
     std::wstring dir = shaderDir;
-    { std::lock_guard<std::mutex> l(g_preMu); g_pre.clear(); }
-    std::thread([this, gen, dir] {
+    g_preThread = std::thread([this, gen, dir] {
         namespace fs = std::filesystem;
         double t0 = NowSeconds();
         int n = 0;
@@ -34,6 +44,7 @@ void Gpu::Precompile() {
         std::regex decl(R"((?:^|\n)[ \t]*(?:\[[^\]]*\][ \t]*)?[\w<>]+[ \t]+((?:VS|PS|CS)(?:_\w+)?)[ \t]*\()");
         std::error_code ec;
         for (auto& f : fs::directory_iterator(dir, ec)) {
+            if (g_preGen != gen) return;
             if (f.path().extension() != L".hlsl") continue;
             std::ifstream in(f.path(), std::ios::binary);
             std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
@@ -45,12 +56,22 @@ void Gpu::Precompile() {
                 auto blob = Compile(file.c_str(), entry.c_str(), profile);
                 if (!blob) continue;
                 std::lock_guard<std::mutex> l(g_preMu);
+                if (g_preGen != gen) return;   // check generation under lock so stale blobs never slip in
                 g_pre[file + ":" + entry] = blob;
                 n++;
             }
         }
         LOG("shaders: %d compiled ahead in %.2f s", n, NowSeconds() - t0);
-    }).detach();
+    });
+}
+
+void Gpu::Shutdown() {
+    StopPrecompile();
+    cache_.clear();
+    linearClamp.Reset(); linearWrap.Reset(); pointClamp.Reset();
+    blendPremul.Reset(); blendAdd.Reset(); blendMax.Reset(); blendOpaque.Reset();
+    raster.Reset();
+    dcomp.Reset(); ctx.Reset(); device.Reset(); adapter.Reset(); factory.Reset();
 }
 
 static std::wstring FindShaderDir() {
@@ -87,10 +108,13 @@ bool Gpu::Init() {
     }
     D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
     UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_DRIVER_TYPE drv = adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
 #ifdef _DEBUG
-    flags |= D3D11_CREATE_DEVICE_DEBUG;
+    HRESULT dhr = D3D11CreateDevice(adapter.Get(), drv, nullptr, flags | D3D11_CREATE_DEVICE_DEBUG, levels, 2,
+                                    D3D11_SDK_VERSION, &device, nullptr, &ctx);
+    if (FAILED(dhr))
 #endif
-    HR_CHECK(D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, levels, 2,
+    HR_CHECK(D3D11CreateDevice(adapter.Get(), drv, nullptr, flags, levels, 2,
                                D3D11_SDK_VERSION, &device, nullptr, &ctx));
     ComPtr<IDXGIDevice> dxgiDev;
     device.As(&dxgiDev);
@@ -169,9 +193,9 @@ ComPtr<ID3DBlob> Gpu::Compile(const char* file, const char* entry, const char* p
 }
 
 ID3D11VertexShader* Gpu::VS(const char* file, const char* entry) {
-    std::string key = std::string(file) + ":" + entry;
-    auto& e = cache_[key];
+    auto& e = cache_[{file, entry, 'V'}];
     if (!e.obj && !e.failed) {
+        std::string key = std::string(file) + ":" + entry;
         auto blob = TakePre(key);
         if (!blob) { double t0 = NowSeconds(); blob = Compile(file, entry, "vs_5_0"); LOG("shader %s compiled during a frame (%.1f ms)", key.c_str(), (NowSeconds() - t0) * 1000); }
         if (!blob) blob = CompileFallback("VS", "vs_5_0");
@@ -183,9 +207,9 @@ ID3D11VertexShader* Gpu::VS(const char* file, const char* entry) {
 }
 
 ID3D11PixelShader* Gpu::PS(const char* file, const char* entry) {
-    std::string key = std::string(file) + ":" + entry;
-    auto& e = cache_[key];
+    auto& e = cache_[{file, entry, 'P'}];
     if (!e.obj && !e.failed) {
+        std::string key = std::string(file) + ":" + entry;
         auto blob = TakePre(key);
         if (!blob) { double t0 = NowSeconds(); blob = Compile(file, entry, "ps_5_0"); LOG("shader %s compiled during a frame (%.1f ms)", key.c_str(), (NowSeconds() - t0) * 1000); }
         if (!blob) blob = CompileFallback("PS", "ps_5_0");
@@ -197,9 +221,9 @@ ID3D11PixelShader* Gpu::PS(const char* file, const char* entry) {
 }
 
 ID3D11ComputeShader* Gpu::CS(const char* file, const char* entry) {
-    std::string key = std::string(file) + ":" + entry;
-    auto& e = cache_[key];
+    auto& e = cache_[{file, entry, 'C'}];
     if (!e.obj && !e.failed) {
+        std::string key = std::string(file) + ":" + entry;
         auto blob = TakePre(key);
         if (!blob) { double t0 = NowSeconds(); blob = Compile(file, entry, "cs_5_0"); LOG("shader %s compiled during a frame (%.1f ms)", key.c_str(), (NowSeconds() - t0) * 1000); }
         if (!blob) blob = CompileFallback("CS", "cs_5_0");
@@ -213,10 +237,14 @@ ID3D11ComputeShader* Gpu::CS(const char* file, const char* entry) {
 bool MakeTexture(DXGI_FORMAT fmt, UINT w, UINT h, UINT bind, ComPtr<ID3D11Texture2D>& tex,
                  ComPtr<ID3D11ShaderResourceView>* srv, ComPtr<ID3D11UnorderedAccessView>* uav,
                  ComPtr<ID3D11RenderTargetView>* rtv, UINT mips, UINT misc) {
+    tex.Reset();
+    if (srv) srv->Reset();
+    if (uav) uav->Reset();
+    if (rtv) rtv->Reset();
+    if (w == 0 || h == 0) return false;
     D3D11_TEXTURE2D_DESC d{};
     d.Width = w; d.Height = h; d.MipLevels = mips; d.ArraySize = 1; d.Format = fmt;
     d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = bind; d.MiscFlags = misc;
-    tex.Reset();
     HR_CHECK(g_gpu.device->CreateTexture2D(&d, nullptr, &tex));
     if (srv) HR_CHECK(g_gpu.device->CreateShaderResourceView(tex.Get(), nullptr, &(*srv)));
     if (uav) {
@@ -235,6 +263,9 @@ bool MakeTexture(DXGI_FORMAT fmt, UINT w, UINT h, UINT bind, ComPtr<ID3D11Textur
 bool MakeStructured(UINT stride, UINT count, bool uav, ComPtr<ID3D11Buffer>& buf,
                     ComPtr<ID3D11ShaderResourceView>* srv, ComPtr<ID3D11UnorderedAccessView>* uavOut,
                     const void* init, bool dynamic) {
+    buf.Reset();
+    if (srv) srv->Reset();
+    if (uavOut) uavOut->Reset();
     D3D11_BUFFER_DESC d{};
     d.ByteWidth = stride * count; d.StructureByteStride = stride;
     d.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;

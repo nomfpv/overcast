@@ -1,5 +1,6 @@
 #include "common.hlsli"
 #include "lyricfx.hlsli"
+#include "ice.hlsli"
 
 // ---------------------------------------------------------------- water field (metaballs)
 // Every drop and bead is splatted additively as an irregular teardrop kernel k = (1 - q^2)^3.
@@ -36,20 +37,21 @@ FieldV VS_Field(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float a = r * st, b = r * rsqrt(st);
     float sag = 0.22 * smoothstep(4.0 * gDpi, 26.0 * gDpi, r);
     float slide = saturate((st - 1) * 2.5);
-    float taper = saturate(0.55 * (st - 1) / st + 0.5 * sag) * 0.5 / 0.5;
-    taper = min(taper, 0.5);
+    float taper = min(saturate(0.55 * (st - 1) / st + 0.5 * sag), 0.5);
     float bH = b * (1 + 0.5 * taper);
     float aF = lerp(a * (1 + 0.5 * sag), min(1.03 * bH, a), slide);
     float aB = max(2 * a - aF, 0.6 * aF);
 
-    // irregular, pinned contact line: low-order harmonics from the seed
+    // irregular, pinned contact line: low-order harmonics + damped capillary wobble on merge + cymatic bass ripple
     float4 h = float4(H1(seed * 91.7 + 1.3), H1(seed * 53.1 + 7.9), H1(seed * 17.3 + 3.1), H1(seed * 71.9 + 5.7));
-    float sizeT = smoothstep(2.0, 30.0, r);
+    float sizeT = smoothstep(2.0 * gDpi, 30.0 * gDpi, r);
     float amp = gIrregular * lerp(0.03, 0.085, sizeT) * (0.8 + 0.4 * h.w) * (1 - 0.45 * slide);
-    amp = min(amp * (1 + 3 * (1 - grow)), 0.25);
+    float capWobble = (1 - grow) * sin(grow * 22.0 + h.x * 6.283) * 0.8;
+    float cymatic = gMusicSill * sizeT * 0.06 * sin(gTime * 32.0 + h.y * 6.283);
+    amp = min(amp * (1 + 2.5 * (1 - grow)) + abs(capWobble) * 0.05 + abs(cymatic), 0.26);
     float3 w = float3(0.4 + 0.3 * h.x, 0.3 + 0.25 * h.y, 0.12 + 0.18 * h.z);
     w /= (w.x + w.y + w.z);
-    float3 ph = 6.2831853 * float3(h.y + h.z, h.x * 1.7 + h.w, h.z * 2.3 + h.x);
+    float3 ph = 6.2831853 * float3(h.y + h.z, h.x * 1.7 + h.w, h.z * 2.3 + h.x) + gMusicSill * sizeT * 0.45 * float3(1, -1.3, 1.7);
     o.lobeA = float4(w.x * cos(ph.x), w.x * sin(ph.x), w.y * cos(ph.y), w.y * sin(ph.y));
     float eps = max(0.015 * min(aF, bH * (1 - taper)), 1e-3);
     o.lobeB = float4(w.z * cos(ph.z), w.z * sin(ph.z), amp, eps);
@@ -99,6 +101,9 @@ float4 PS_Field(FieldV i) : SV_Target {
     float e = i.lobeB.w;
     float bw, hs, dw, dh;
     float k0 = Kernel(i, i.local, S, bw, hs);
+    // fast corner reject: skip the 4 finite-difference kernels outside the bounding support
+    float maxR = max(max(i.shape.x, i.shape.y), i.shape.z) * S * (1 + i.lobeB.z) + e * 2.0;
+    if (k0 <= 0 && dot(i.local, i.local) > maxR * maxR) discard;
     float kxp = Kernel(i, i.local + float2(e, 0), S, dw, dh);
     float kxm = Kernel(i, i.local - float2(e, 0), S, dw, dh);
     float kyp = Kernel(i, i.local + float2(0, e), S, dw, dh);
@@ -118,16 +123,7 @@ Texture2D<float4> gFogPrev : register(t0);
 SamplerState gLin : register(s0);
 
 struct FsV { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-
-float VNoise(float2 p) {
-    float2 i = floor(p), f = frac(p);
-    float2 u = f * f * (3 - 2 * f);
-    float a = (Hash(asuint(i.x) * 73856093u ^ asuint(i.y) * 19349663u) & 0xffff) / 65535.0;
-    float b = (Hash(asuint(i.x + 1) * 73856093u ^ asuint(i.y) * 19349663u) & 0xffff) / 65535.0;
-    float c = (Hash(asuint(i.x) * 73856093u ^ asuint(i.y + 1) * 19349663u) & 0xffff) / 65535.0;
-    float d = (Hash(asuint(i.x + 1) * 73856093u ^ asuint(i.y + 1) * 19349663u) & 0xffff) / 65535.0;
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
+float VNoise(float2 p) { return ValueNoise2D(p); }
 
 float4 PS_FogUpdate(FsV i) : SV_Target {
     float2 tex;
@@ -164,10 +160,68 @@ float4 PS_FogUpdate(FsV i) : SV_Target {
 
     float g = s.g - (spd * 0.3 + 0.015) * (0.5 + nSlow) * dt;
     float b = s.b - ((spd * 0.08 + 0.004) * (0.5 + nSlow) + 3.5 * s.r * s.r) * dt;
-    // stochastic rounding keeps tiny per-frame decrements alive in fp16
-    uint seed = Hash(asuint(i.pos.x) * 1973u ^ asuint(i.pos.y) * 9277u ^ gFrame * 26699u);
+    // stochastic rounding (+/- 0.5 ULP for fp16 in [0.5, 1.0], where ULP = 1/1024) keeps tiny per-frame decrements alive at 240+ Hz
+    uint seed = Hash((uint)i.pos.x * 1973u ^ (uint)i.pos.y * 9277u ^ gFrame * 26699u);
     float4 o = saturate(float4(r, g, b, a));
-    float4 jitter = (float4(Rand(seed), Rand(seed), Rand(seed), Rand(seed)) - 0.5) / 2048.0;
+    float4 jitter = (float4(Rand(seed), Rand(seed), Rand(seed), Rand(seed)) - 0.5) / 1024.0;
+    return saturate(o + jitter * step(0.0001, o));
+}
+
+// ---------------------------------------------------------------- ice: frost that grows in, breath fog
+// Frost itself is drawn procedurally in composite.hlsl (fern crystals and haze); this texture only holds where
+// the cursor, its warmth and the glowing words melted it (R = melted amount, refreezing slowly).
+// Breath fog is a soft patch that blooms at the cursor while it is held and fades.
+Texture2D<float4> gIcePrev : register(t0);
+
+float4 PS_IceUpdate(FsV i) : SV_Target {
+    float2 tex;
+    gIcePrev.GetDimensions(tex.x, tex.y);
+    float2 t = 1 / tex;
+    float2 uv = i.uv;
+    float4 s = gIcePrev.SampleLevel(gLin, uv, 0);
+    float ice = s.r, breath = s.g, id = s.b;
+    float2 px = uv * gScreen;
+    float aspect = gScreen.x / gScreen.y;
+    float2 pp = px / gScreen.y;
+    uint seed = Hash((uint)i.pos.x * 1973u ^ (uint)i.pos.y * 9277u ^ gIceStep * 26699u);
+    float dt = min(gIceDt, 0.1);
+
+    // ---- breath: spreads a little, fades raggedly, blooms at the held cursor
+    if (breath > 0.0005 || gIceBreathOn > 0.5) {
+        float bn = 0.25 * (gIcePrev.SampleLevel(gLin, uv + float2(t.x, 0), 0).g + gIcePrev.SampleLevel(gLin, uv - float2(t.x, 0), 0).g +
+                           gIcePrev.SampleLevel(gLin, uv + float2(0, t.y), 0).g + gIcePrev.SampleLevel(gLin, uv - float2(0, t.y), 0).g);
+        breath = lerp(breath, bn, saturate(dt * 2.5));
+        float nz = VNoise(px * 0.05 + float2(gTime * 0.05, 3.7)) * 0.6 + VNoise(px * 0.13 + 8.1) * 0.4;
+        breath -= dt * (0.12 + 0.2 * nz) * (1 + 2.0 * (1 - smoothstep(0.0, 0.3, breath)));
+        if (gIceBreathOn > 0.5) {
+            float d = length(px - gIceSeg.zw) / (gIceRadius * 2.8);
+            breath += dt * 2.4 * exp(-d * d * 1.6) * (1 - breath) * (0.7 + 0.6 * nz);
+            breath = min(breath, 0.95);
+        }
+    }
+    // ---- the cursor wipes the breath and its warmth melts the ice
+    if (gIceWipe > 0.5) {
+        float2 a = gIceSeg.xy, ba = gIceSeg.zw - gIceSeg.xy;
+        float L2 = dot(ba, ba);
+        float u = L2 > 1e-6 ? saturate(dot(px - a, ba) / L2) : 0;
+        float d = length(px - a - ba * u);
+        float r = gIceRadius;
+        float wipe = 1 - smoothstep(0.65 * r, 1.05 * r, d);
+        float warm = 1 - smoothstep(0.9 * r, 1.7 * r, d);
+        breath *= 1 - wipe;
+        ice = min(max(ice, wipe) + 0.5 * warm * 0.5, 1);
+    }
+    // the glowing words warm the pane
+    if (gMelt > 0.001) {
+        float warm = gFxMask.SampleLevel(gFxLin, uv, 1.0).a * 0.8 + gFxMask.SampleLevel(gFxLin, uv, 3.0).a * 0.6;
+        ice = min(ice + gMelt * warm * dt * 1.2, 1);
+    }
+
+    // ---- the melted holes refreeze slowly
+    if (gIceTick > 0 && gIceFrost > 0.03) ice = max(ice - gIceTick * 0.02 * (0.5 + Rand(seed)), 0);
+    if (ice < 0.002) { ice = 0; id = 0; }
+    float4 o = float4(saturate(ice), saturate(breath), saturate(id), 0);
+    float4 jitter = (float4(Rand(seed), Rand(seed), Rand(seed), 0) - 0.5) / 1024.0;
     return saturate(o + jitter * step(0.0001, o));
 }
 
@@ -214,11 +268,13 @@ float4 PS_Stamp(StV i) : SV_Target {
     float px = 2;   // fog state is half resolution
     float4 o;
     if (i.par.z < 0.5) {
-        float n = VNoise(i.p / r * 0.55 + 61.7) * 0.7 + VNoise(i.p / r * 1.7 + 5.3) * 0.3;
-        float rw = r * (0.93 + 0.14 * n);
-        float prof = 1 - smoothstep(rw - px, rw + px, d);
-        float ridge = smoothstep(rw - px, rw + 1.5 * px, d) * (1 - smoothstep(rw + 0.12 * r, rw + 0.45 * r + 2 * px, d));
-        o = float4(strength * prof, strength * prof, strength * 0.75 * ridge, 0);
+        // organic meandering wake with softer, pinched edges so cleared mist trails never read as straight vertical bars
+        float n = VNoise(i.p / max(r, 2.0) * 0.55 + 61.7 + i.par.w * 19.0) * 0.65 + VNoise(i.p / max(r, 2.0) * 1.7 + 5.3) * 0.35;
+        float rw = r * (0.78 + 0.32 * n);
+        float soft = max(px * 1.6, r * 0.22);
+        float prof = 1 - smoothstep(rw - soft, rw + soft, d);
+        float ridge = smoothstep(rw - soft, rw + 1.2 * soft, d) * (1 - smoothstep(rw + 0.14 * r, rw + 0.55 * r + 2 * px, d));
+        o = float4(strength * prof, strength * prof, strength * 0.85 * ridge, 0);
     } else {
         float n = VNoise(i.p / r * 0.9 + 17.3);
         float rw = r * (0.96 + 0.08 * n);

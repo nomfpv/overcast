@@ -125,7 +125,7 @@ bool DesktopCapture::Update() {
     bool changed = false;
     if (info.LastPresentTime.QuadPart != 0) {
         ComPtr<ID3D11Texture2D> frame;
-        res.As(&frame);
+        if (FAILED(res.As(&frame)) || !frame) { dup_->ReleaseFrame(); return false; }
         D3D11_TEXTURE2D_DESC fd;
         frame->GetDesc(&fd);
         auto* ctx = g_gpu.ctx.Get();
@@ -140,37 +140,41 @@ bool DesktopCapture::Update() {
                 rawDesc_ = rd;
                 if (!unCb_) MakeConstant(48, unCb_);
             }
-            if (rawSrv_) {
-                ctx->CopyResource(raw_.Get(), frame.Get());
-                struct { float scale, srgb, maxA, clean; int slot[4]; float step, pad[3]; } c{};
-                bool srgb = fd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
-                c.scale = srgb ? g_captureSdrScale : 1.0f; c.srgb = srgb ? 1.0f : 0.0f;
-                c.maxA = srgb ? 0.8f : 0.95f;   // 8-bit captures lose too much precision under thick weather
-                c.clean = justShown ? 1.0f : 0.0f;
-                for (int i = 0; i < kRing; i++) c.slot[i] = ringSrv[i] ? ringFrame[i] : -1;
-                c.step = kMarkStep;
-                Upload(unCb_.Get(), &c, sizeof c);
-                justShown = false;
-                D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
-                ctx->RSSetViewports(1, &vp);
-                ctx->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
-                ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
-                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                ctx->IASetInputLayout(nullptr);
-                ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
-                ctx->PSSetShader(g_gpu.PS("uncomposite.hlsl", "PS_Uncomposite"), nullptr, 0);
-                ID3D11ShaderResourceView* srvs[5] = {rawSrv_.Get(), ringSrv[0].Get(), ringSrv[1].Get(), ringSrv[2].Get(), ringSrv[3].Get()};
-                ctx->PSSetShaderResources(0, 5, srvs);
-                ctx->PSSetConstantBuffers(0, 1, unCb_.GetAddressOf());
-                ctx->Draw(3, 0);
-                ID3D11ShaderResourceView* nul[5] = {};
-                ctx->PSSetShaderResources(0, 5, nul);
-                ctx->OMSetRenderTargets(0, nullptr, nullptr);
-            }
+            if (!rawSrv_ || !unCb_) { dup_->ReleaseFrame(); return false; }
+            ctx->CopyResource(raw_.Get(), frame.Get());
+            struct UncompositeCB { float scale, srgb, maxA, clean; int slot[4]; float step, pad[3]; } c{};
+            static_assert(sizeof(UncompositeCB) == 48);
+            bool srgb = fd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+            c.scale = srgb ? g_captureSdrScale : 1.0f; c.srgb = srgb ? 1.0f : 0.0f;
+            c.maxA = srgb ? 0.85f : 0.96f;   // 8-bit captures lose too much precision under thick weather
+            c.clean = justShown ? 1.0f : 0.0f;
+            for (int i = 0; i < kRing; i++) c.slot[i] = ringSrv[i] ? ringFrame[i] : -1;
+            c.step = kMarkStep;
+            Upload(unCb_.Get(), &c, sizeof c);
+            justShown = false;
+            D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
+            ctx->RSSetViewports(1, &vp);
+            ctx->RSSetState(g_gpu.raster.Get());
+            ctx->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
+            ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->IASetInputLayout(nullptr);
+            ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+            ctx->PSSetShader(g_gpu.PS("uncomposite.hlsl", "PS_Uncomposite"), nullptr, 0);
+            ID3D11ShaderResourceView* srvs[5] = {rawSrv_.Get(), ringSrv[0].Get(), ringSrv[1].Get(), ringSrv[2].Get(), ringSrv[3].Get()};
+            ctx->PSSetShaderResources(0, 5, srvs);
+            ctx->PSSetSamplers(0, 1, g_gpu.pointClamp.GetAddressOf());
+            ctx->PSSetConstantBuffers(0, 1, unCb_.GetAddressOf());
+            ctx->Draw(3, 0);
+            ID3D11ShaderResourceView* nul[5] = {};
+            ctx->PSSetShaderResources(0, 5, nul);
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
         } else if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (int)fd.Width == w_ && (int)fd.Height == h_) {
             ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
         } else {
-            // 8-bit source: convert sRGB to linear scRGB in a full-screen pass
+            // 8-bit source, or a size that differs from ours (rotated/scaled output, also while compensating, where the
+            // self-refraction removal can't line up): stretch into our texture in a full-screen pass
+            bool fp16 = fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
             D3D11_TEXTURE2D_DESC cd = fd;
             cd.BindFlags = D3D11_BIND_SHADER_RESOURCE; cd.MiscFlags = 0; cd.CPUAccessFlags = 0; cd.Usage = D3D11_USAGE_DEFAULT;
             cd.MipLevels = 1; cd.ArraySize = 1;
@@ -194,7 +198,7 @@ bool DesktopCapture::Update() {
             ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx->IASetInputLayout(nullptr);
             ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
-            ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", "PS_SrgbToLinear"), nullptr, 0);
+            ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", fp16 ? "PS_Copy" : "PS_SrgbToLinear"), nullptr, 0);
             ctx->PSSetShaderResources(0, 1, stagingSrv_.GetAddressOf());
             ctx->PSSetSamplers(0, 1, g_gpu.pointClamp.GetAddressOf());
             ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
@@ -211,6 +215,9 @@ bool DesktopCapture::Update() {
 }
 
 void DesktopCapture::Release() {
-    dup_.Reset(); tex.Reset(); srv.Reset(); rtv_.Reset(); raw_.Reset(); rawSrv_.Reset(); staging_.Reset(); stagingSrv_.Reset();
+    dup_.Reset(); tex.Reset(); srv.Reset(); rtv_.Reset();
+    raw_.Reset(); rawSrv_.Reset(); unCb_.Reset();
+    staging_.Reset(); stagingSrv_.Reset(); sdrCb_.Reset();
+    for (int i = 0; i < kRing; i++) { ring[i].Reset(); ringSrv[i].Reset(); ringFrame[i] = -1; }
     available = false;
 }

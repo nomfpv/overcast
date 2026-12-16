@@ -1,5 +1,6 @@
 #include "textfx.h"
 #include "gpu.h"
+#include <shlobj.h>
 #include <cwctype>
 
 TextFx g_text;
@@ -44,8 +45,7 @@ public:
         // Glyph outlines come relative to the baseline origin; shift them into place.
         ComPtr<ID2D1PathGeometry> g;
         ComPtr<ID2D1GeometrySink> s;
-        factory_->CreatePathGeometry(&g);
-        g->Open(&s);
+        if (FAILED(factory_->CreatePathGeometry(&g)) || FAILED(g->Open(&s))) return S_OK;
         run->fontFace->GetGlyphRunOutline(run->fontEmSize, run->glyphIndices, run->glyphAdvances, run->glyphOffsets,
                                           run->glyphCount, run->isSideways, run->bidiLevel % 2, s.Get());
         s->Close();
@@ -91,6 +91,11 @@ bool TextFx::Init() {
         ComPtr<IDWriteFactory6> dw6; dw_.As(&dw6);
         ComPtr<IDWriteFontSetBuilder2> b;
         if (dw6 && SUCCEEDED(dw6->CreateFontSetBuilder(&b))) {
+            std::wstring sysFonts = L"C:\\Windows\\Fonts\\";
+            if (PWSTR fp = nullptr; SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &fp)) && fp) {
+                sysFonts = std::wstring(fp) + L"\\";
+                CoTaskMemFree(fp);
+            }
             wchar_t local[MAX_PATH] = L""; GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
             const wchar_t* files[] = {L"BarlowCondensed-Black.ttf", L"BarlowCondensed-ExtraLight.ttf",
                 L"PlayfairDisplay-Black.ttf", L"PlayfairDisplay-Italic.ttf", L"RobotoSlab-Black.ttf", L"Oswald-Bold.ttf", L"Oswald-Light.ttf",
@@ -98,7 +103,7 @@ bool TextFx::Init() {
                 L"Inter-Thin.ttf", L"Inter-Black.ttf", L"Inter-Medium.ttf"};
             int added = 0;
             for (auto f : files)
-                for (std::wstring dir : {std::wstring(L"C:\\Windows\\Fonts\\"), std::wstring(local) + L"\\Microsoft\\Windows\\Fonts\\", ExeDir() + L"\\fonts\\"})
+                for (std::wstring dir : {sysFonts, std::wstring(local) + L"\\Microsoft\\Windows\\Fonts\\", ExeDir() + L"\\fonts\\"})
                     if (GetFileAttributesW((dir + f).c_str()) != INVALID_FILE_ATTRIBUTES && SUCCEEDED(b->AddFontFile((dir + f).c_str()))) { added++; break; }
             ComPtr<IDWriteFontSet> set; ComPtr<IDWriteFontCollection2> c2;
             if (added && SUCCEEDED(b->CreateFontSet(&set))) {
@@ -122,8 +127,8 @@ bool TextFx::Init() {
             if (f && priv && SUCCEEDED(priv->FindFamilyName(f, &idx, &exists)) && exists) { fam = f; coll = priv.Get(); break; }
             if (f && SUCCEEDED(sys->FindFamilyName(f, &idx, &exists)) && exists) { fam = f; break; }
         }
-        dw_->CreateTextFormat(fam, coll, d.weight, d.style, d.stretch, 100.0f, L"en-us", &formats_[i]);
-        formats_[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        if (SUCCEEDED(dw_->CreateTextFormat(fam, coll, d.weight, d.style, d.stretch, 100.0f, L"en-us", &formats_[i])) && formats_[i])
+            formats_[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         tracking_[i] = d.tracking;
         // log the weight that really matched: a missing weight silently falls back to the nearest one
         int got = 0; UINT32 idx; BOOL exists = FALSE; ComPtr<IDWriteFontFamily> ff; ComPtr<IDWriteFont> font;
@@ -134,6 +139,16 @@ bool TextFx::Init() {
     }
     ctx_->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush_);
     return true;
+}
+
+void TextFx::Shutdown() {
+    cache_.clear();
+    if (ctx_) ctx_->SetTarget(nullptr);
+    target_.Reset(); out_.Reset(); brush_.Reset();
+    for (auto& f : formats_) f.Reset();
+    for (auto& f : fonts_) f.Reset();
+    for (auto& s : space_) s = 0;
+    ctx_.Reset(); device_.Reset(); dw_.Reset(); factory_.Reset();
 }
 
 ComPtr<ID2D1Bitmap1> TextFx::TargetFor(ID3D11Texture2D* tex) {
@@ -157,9 +172,12 @@ bool TextFx::BindTarget(ID3D11Texture2D* tex) {
 }
 
 std::wstring TextFx::Shape(const std::wstring& text, Face f) const {
-    if (!kFaces[(int)f].upper) return text;
-    std::wstring s = text;
-    LCMapStringEx(LOCALE_NAME_USER_DEFAULT, LCMAP_UPPERCASE, text.c_str(), (int)text.size(), s.data(), (int)s.size(), nullptr, nullptr, 0);
+    if (!kFaces[(int)f].upper || text.empty()) return text;
+    // Two-pass LCMapStringEx so characters that expand on uppercase (e.g. German ß -> SS) are never truncated
+    int n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr, 0);
+    if (n <= 0) return text;
+    std::wstring s(n, 0);
+    LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.c_str(), (int)text.size(), s.data(), n, nullptr, nullptr, 0);
     return s;
 }
 
@@ -183,9 +201,9 @@ Glyphs TextFx::Build(const std::wstring& text0, Face f) {
     float top = (out.h - content) * 0.5f;      // half-leading, may be negative
     // shift so the geometry is centred on the line box: origin of layout at (-w/2, top - h/2)
     float ox = -out.w * 0.5f, oy = top - out.h * 0.5f;
-    factory_->CreatePathGeometry(&out.geo);
+    if (FAILED(factory_->CreatePathGeometry(&out.geo)) || !out.geo) return out;
     ComPtr<ID2D1GeometrySink> sink;
-    out.geo->Open(&sink);
+    if (FAILED(out.geo->Open(&sink)) || !sink) { out.geo.Reset(); return out; }
     sink->SetFillMode(D2D1_FILL_MODE_WINDING);
     OutlineSink r(factory_.Get(), sink.Get());
     lay->Draw(nullptr, &r, ox, oy);
@@ -212,9 +230,9 @@ Glyphs TextFx::Build(const std::wstring& text0, Face f) {
 }
 
 const Glyphs& TextFx::Get(const std::wstring& text, Face f) {
-    std::wstring key = std::to_wstring((int)f) + L"|" + text;
-    auto it = cache_.find(key);
-    if (it == cache_.end()) it = cache_.emplace(key, Entry{Build(text, f), frame_}).first;
+    CacheKeyView kv{f, text};
+    auto it = cache_.find(kv);
+    if (it == cache_.end()) it = cache_.emplace(CacheKey{f, text}, Entry{Build(text, f), frame_}).first;
     it->second.used = frame_;
     return it->second.g;
 }
@@ -227,11 +245,17 @@ TextMetrics TextFx::Measure(const std::wstring& text, Face f) {
 bool TextFx::Covers(Face f, const std::wstring& text) {
     auto& font = fonts_[(int)f];
     if (!font) return false;
-    for (wchar_t c : text) {
-        if (c < 0x80 && !iswalpha(c)) continue;   // spaces, digits, punctuation: every face has them
-        if (iswspace(c) || iswpunct(c)) continue;
+    for (size_t i = 0; i < text.size(); i++) {
+        uint32_t cp = text[i];
+        // Decode UTF-16 surrogate pairs into full Unicode code points for HasCharacter
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.size()) {
+            uint32_t lo = text[i + 1];
+            if (lo >= 0xDC00 && lo <= 0xDFFF) { cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00)); i++; }
+        }
+        if (cp < 0x80 && !iswalpha((wchar_t)cp)) continue;
+        if (cp < 0x10000 && (iswspace((wchar_t)cp) || iswpunct((wchar_t)cp))) continue;
         BOOL has = FALSE;
-        if (FAILED(font->HasCharacter(c, &has)) || !has) return false;
+        if (FAILED(font->HasCharacter(cp, &has)) || !has) return false;
     }
     return true;
 }

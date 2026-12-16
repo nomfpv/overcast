@@ -14,30 +14,20 @@ float3 FxLight(float2 uv) {
     return (gFxMask.SampleLevel(gFxLin, uv, 2.0).rgb * 0.7 + gFxMask.SampleLevel(gFxLin, uv, 4.0).rgb * 0.9) * gLyricLight;
 }
 
-float FxVN(float2 p) {
-    float2 i = floor(p), f = frac(p);
-    float2 u = f * f * (3 - 2 * f);
-    float a = (Hash(asuint(i.x) * 73856093u ^ asuint(i.y) * 19349663u) & 0xffff) / 65535.0;
-    float b = (Hash(asuint(i.x + 1) * 73856093u ^ asuint(i.y) * 19349663u) & 0xffff) / 65535.0;
-    float c = (Hash(asuint(i.x) * 73856093u ^ asuint(i.y + 1) * 19349663u) & 0xffff) / 65535.0;
-    float d = (Hash(asuint(i.x + 1) * 73856093u ^ asuint(i.y + 1) * 19349663u) & 0xffff) / 65535.0;
-    return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
-}
+float FxVN(float2 p) { return ValueNoise2D(p); }
 
-// ---- water beads hanging under the letters in rain. Each bead column has a fixed place and its own rhythm:
-// the bead swells, necks and lets go. CS_Caps spawns the falling drip at the exact moment the phase wraps,
-// so the drawn bead and the particle agree.
+// ---- water beads hanging under the letters in rain. Uses CPU-integrated gRainPhase so rain modulation never strobes beads.
 float BeadSpacing() { return 14.0 * gDpi; }
 bool Bead(int j, out float xc, out float period, out float off, out float rMax) {
-    uint h = Hash(asuint(j) * 2654435761u + 977u);
-    float a = (h & 1023) / 1023.0, b = ((h >> 10) & 1023) / 1023.0, c = ((h >> 20) & 1023) / 1023.0;
+    uint h = Hash((uint)j * 2654435761u + 977u);
+    float a = (h & 1023u) / 1023.0, b = ((h >> 10) & 1023u) / 1023.0, c = ((h >> 20) & 1023u) / 1023.0;
     xc = (j + 0.15 + 0.7 * a) * BeadSpacing();
-    period = lerp(1.6, 5.0, b) / (0.45 + gRain);
+    period = lerp(1.6, 5.0, b);
     off = c;
     rMax = (2.4 + 2.8 * frac(a * 7.31)) * gDpi;
     return frac(a * 13.7 + b * 3.1) < gWetBeads;
 }
-float BeadPhase(float period, float off, float t) { return frac(t / period + off); }
+float BeadPhase(float period, float off, float phase) { return frac(phase / period + off); }
 
 // Cap height under a point just inside the top of a letter, smoothed across cells so caps have round ends.
 float CapCol(int cx, int cy) {
@@ -64,7 +54,8 @@ float4 DressLyric(float2 px, float4 base) {
     float nearCap = gFxCap.Load(int3(cell, 0)).g;
     if (nearCap > 0.25 && L.a < 0.98) {
         float dl = -1, aPrev = L.a;
-        [loop] for (int k = 1; k <= 16; k++) {
+        int maxK = min((int)ceil(gCapMax + 4), 28);
+        [loop] for (int k = 1; k <= maxK; k++) {
             if (k > nearCap + 2) break;
             float ak = FxA(px + float2(0, k));
             if (ak > kSolid) { dl = k - 1 + saturate((kSolid - aPrev) / max(ak - aPrev, 1e-3)); break; }
@@ -73,39 +64,37 @@ float4 DressLyric(float2 px, float4 base) {
         if (dl >= 0) {
             float2 surf = px + float2(0, dl + 1.5);
             float h = CapHeightAt(surf);
-            h *= 0.82 + 0.36 * FxVN(float2(px.x * 0.19, 3.7)) ;            // a lumpy crest, not a ruler line
+            h *= 0.82 + 0.36 * FxVN(float2(px.x * 0.19, 3.7));
             float cov = saturate(h - dl + 0.5) * smoothstep(0.4, 1.2, h);
             if (cov > 0.001) {
-                float tTop = saturate(dl / max(h, 1e-3));                     // 0 at the letter, 1 at the crest
+                float tTop = saturate(dl / max(h, 1e-3));
                 float4 under = gFxLyr.Load(int3(surf + float2(0, 1), 0));
                 float3 glowC = under.rgb / max(under.a, 0.05);
                 float3 snowC = pw * lerp(float3(0.70, 0.78, 0.93), float3(0.98, 0.985, 1.0), smoothstep(0.1, 0.9, tTop));
-                snowC *= (1 - gDarkness * 0.4) * (1 + gFlash * 2.0);
-                // the glowing word lights the snow on it from below: light scatters up through the cap
+                snowC *= (1 - gDarkness * 0.4) * lerp(1, gLookTint, 0.5) * (1 + gFlash * 2.0 * gBoltTint);
                 snowC += glowC * 0.6 * (1 - tTop) * (1 - tTop) + glowC * 0.12;
-                uint s = Hash(asuint(floor(px.x)) * 92837u ^ asuint(floor(px.y)) * 689287u);
-                float sparkle = (s & 511) < 3 ? pow(saturate(0.5 + 0.5 * sin(gTime * (2.0 + ((s >> 12) & 7) * 0.5) + (s >> 9))), 8) : 0;
+                uint s = Hash((uint)px.x * 92837u ^ (uint)px.y * 689287u);
+                float sph = ((s >> 9) & 1023u) / 1023.0 * 6.2831853;
+                float sparkle = (s & 511u) < 3u ? pow(saturate(0.5 + 0.5 * sin(gTime * (2.0 + ((s >> 12) & 7u) * 0.5) + sph)), 8) : 0;
                 snowC += pw * 1.6 * sparkle * gSparkle * tTop;
                 o = float4(snowC, 1) * cov + o * (1 - cov);
             }
         }
     }
 
-    // where snow sits on a letter, the letter's top edge lies in the snow's shade: a thin darker seam that
-    // separates a white cap from a white letter
     if (nearCap > 0.25 && L.a > kSolid && (FxA(px - float2(0, 1.5)) < kSolid || FxA(px - float2(0, 3)) < kSolid)) {
         float k = smoothstep(0.8, 2.5, CapHeightAt(px + float2(0, 1))) * 0.5;
         o.rgb *= 1 - k;
     }
 
-    // ---- rain: water gathers on the underside of the letters and hangs in beads
-    if (gWetBeads > 0.001 && L.a < kSolid + 0.1 && (FxOcc(px - float2(0, 4)) > kSolid || FxOcc(px - float2(0, 10)) > kSolid || FxOcc(px - float2(0, 16)) > kSolid)) {
+    // ---- rain: water gathers on the underside of the letters and hangs in beads (DPI-scaled look-up)
+    if (gWetBeads > 0.001 && L.a < kSolid + 0.1 && (FxOcc(px - float2(0, 4 * gDpi)) > kSolid || FxOcc(px - float2(0, 10 * gDpi)) > kSolid || FxOcc(px - float2(0, 16 * gDpi)) > kSolid)) {
         float S = BeadSpacing();
         int j0 = (int)floor(px.x / S);
         [loop] for (int j = j0 - 1; j <= j0 + 1; j++) {
             float xc, per, off, rMax;
             if (!Bead(j, xc, per, off, rMax)) continue;
-            float ph = BeadPhase(per, off, gTime);
+            float ph = BeadPhase(per, off, gRainPhase);
             float r = rMax * (0.3 + 0.7 * pow(ph, 0.6));
             float dx = px.x - xc;
             if (abs(dx) > r + 1) continue;

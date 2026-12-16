@@ -18,6 +18,7 @@ struct Line {
     std::wstring text;
     std::vector<Word> words;
     std::wstring adlib;         // "(ooh)" side notes
+    std::wstring trans;         // translation / romanisation that came with the line (second language of a bilingual LRC)
     bool adlibOnly = false;
     bool chorus = false;        // the line repeats somewhere in the song
     bool inst = false;          // instrumental break marker
@@ -50,8 +51,9 @@ std::wstring Status();
 std::vector<std::wstring> Tokenize(const std::wstring& text);
 bool IsSmallWord(const std::wstring& w);
 bool Busy(uint32_t trackId);                  // the fetch for this track is still running (an upgrade may still come)
-// App start: opens the provider connections at once and keeps them warm while music plays (needs media::Start).
+// App start / shutdown: opens the provider connections at once and keeps them warm while music plays (needs media::Start).
 void Start();
+void Stop();
 // --lyrics-bench: fetch every song in the list (lines "artist<TAB>title<TAB>duration") and log timings.
 // cacheDir: empty = no disk cache, "*" = the real one under %APPDATA%. gap: seconds between songs (real listening
 // lets connections go idle); warm: run the keep-warm thread as the app does while music plays.

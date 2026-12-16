@@ -1,8 +1,11 @@
 #include "ui.h"
 #include "gpu.h"
+#include "weather.h"
 #include "kinetic.h"
 #include "media.h"
 #include "sync.h"
+#include "appfeat.h"
+#include "live_weather.h"
 #include <shellapi.h>
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -10,6 +13,7 @@
 #include "imgui_impl_dx11.h"
 #include <dwmapi.h>
 #include <wincodec.h>
+#include <shlobj.h>
 #include <map>
 #include <cstdarg>
 
@@ -31,18 +35,88 @@ bool g_snap = false, g_snapUser = false;   // --ui-snapshot: offscreen; saved pr
 char g_query[64] = "";
 constexpr int kPages = 6;
 
-// one calm, dark palette with a single muted red accent
-constexpr ImU32 kBg = IM_COL32(13, 14, 17, 255);
-constexpr ImU32 kPanel = IM_COL32(21, 23, 28, 255);
-constexpr ImU32 kLine = IM_COL32(38, 41, 49, 255);
-constexpr ImU32 kText = IM_COL32(224, 226, 232, 255);
-constexpr ImU32 kDim = IM_COL32(126, 132, 144, 255);
-constexpr ImU32 kFaint = IM_COL32(106, 112, 126, 255);
-constexpr ImU32 kAccent = IM_COL32(204, 88, 90, 255);
-constexpr ImU32 kAccentDeep = IM_COL32(132, 56, 60, 255);
+// Icon-crafted midnight-storm palette (sampled directly from res/overcast.png)
+constexpr ImU32 kBg = IM_COL32(10, 13, 24, 255);             // #0A0D18 deep midnight indigo
+constexpr ImU32 kBgBot = IM_COL32(15, 20, 38, 255);          // #0F1426 subtle lower-sky gradient
+constexpr ImU32 kPanel = IM_COL32(16, 21, 38, 255);          // #101526 storm-card surface
+constexpr ImU32 kPanelHi = IM_COL32(23, 30, 54, 255);        // #171E36 elevated hover/card
+constexpr ImU32 kLine = IM_COL32(43, 53, 88, 255);           // #2B3558 indigo hairline
+constexpr ImU32 kText = IM_COL32(236, 242, 255, 255);        // #ECF2FF crisp cloud-white
+constexpr ImU32 kDim = IM_COL32(138, 154, 192, 255);         // #8A9AC0 cool rain-slate
+constexpr ImU32 kFaint = IM_COL32(92, 108, 148, 255);        // #5C6C94 muted meta
+constexpr ImU32 kAccent = IM_COL32(94, 176, 255, 255);       // #5EB0FF cloud sky-blue
+constexpr ImU32 kAccentDeep = IM_COL32(44, 58, 126, 255);    // #2C3A7E deep cobalt fill
+constexpr ImU32 kIconEdge = IM_COL32(88, 101, 255, 255);     // #5865FF crisp icon pixel outline
+constexpr ImU32 kIce = IM_COL32(143, 216, 234, 255);         // #8FD8EA raindrop ice-cyan
+constexpr ImU32 kGold = IM_COL32(250, 217, 150, 255);        // #FAD996 pixel music-note gold
+constexpr ImU32 kGlint = IM_COL32(244, 248, 255, 235);       // crisp 1px pixel specular highlight
 ImVec4 V4(ImU32 c) { return ImGui::ColorConvertU32ToFloat4(c); }
 ImU32 Alpha(ImU32 c, float a) { return (c & 0x00ffffff) | ((ImU32)(Clamp01(a) * 255.0f) << 24); }
+ImU32 Fade(ImU32 c) {
+    float a = ImGui::GetStyle().Alpha;
+    if (a >= 0.999f) return c;
+    return (c & 0x00ffffffu) | ((ImU32)((float)((c >> 24) & 0xffu) * a + 0.5f) << 24);
+}
 float S(float v) { return v * g_sc; }
+
+// Crisp pixel-notched container (2 px stepped corners matching the pixel-art outline of res/overcast.png)
+void PixelBox(ImDrawList* dl, ImVec2 a, ImVec2 b, ImU32 fill, ImU32 border, ImU32 topHighlight = 0, float notch = 2.0f) {
+    fill = Fade(fill); border = Fade(border); topHighlight = Fade(topHighlight);
+    float n = std::round(S(notch));
+    float x0 = std::round(a.x), y0 = std::round(a.y), x1 = std::round(b.x), y1 = std::round(b.y);
+    if (x1 - x0 < n * 2 + 2 || y1 - y0 < n * 2 + 2) {
+        if (fill & 0xff000000u) dl->AddRectFilled(a, b, fill);
+        if (border & 0xff000000u) dl->AddRect(a, b, border);
+        return;
+    }
+    if (fill & 0xff000000u) {
+        dl->AddRectFilled(ImVec2(x0 + n, y0), ImVec2(x1 - n, y1), fill);
+        dl->AddRectFilled(ImVec2(x0, y0 + n), ImVec2(x1, y1 - n), fill);
+    }
+    if (topHighlight & 0xff000000u)
+        dl->AddRectFilled(ImVec2(x0 + n + 1, y0 + 1), ImVec2(x1 - n - 1, y0 + 2), topHighlight);
+    if (border & 0xff000000u) {
+        float t = std::max(1.0f, std::round(S(1.0f)));
+        // horizontal & vertical outer edges
+        dl->AddRectFilled(ImVec2(x0 + n, y0), ImVec2(x1 - n, y0 + t), border);
+        dl->AddRectFilled(ImVec2(x0 + n, y1 - t), ImVec2(x1 - n, y1), border);
+        dl->AddRectFilled(ImVec2(x0, y0 + n), ImVec2(x0 + t, y1 - n), border);
+        dl->AddRectFilled(ImVec2(x1 - t, y0 + n), ImVec2(x1, y1 - n), border);
+        // stepped corner pixels
+        dl->AddRectFilled(ImVec2(x0 + t, y0 + t), ImVec2(x0 + n, y0 + n), border);
+        dl->AddRectFilled(ImVec2(x1 - n, y0 + t), ImVec2(x1 - t, y0 + n), border);
+        dl->AddRectFilled(ImVec2(x0 + t, y1 - n), ImVec2(x0 + n, y1 - t), border);
+        dl->AddRectFilled(ImVec2(x1 - n, y1 - n), ImVec2(x1 - t, y1 - t), border);
+    }
+}
+
+// Hand-crafted 7x7 crisp pixel-art glyphs echoing res/overcast.png (overview, cloud, drop, note, wave, gear)
+void PixelGlyph(ImDrawList* dl, ImVec2 origin, float px, int id, ImU32 mainCol, ImU32 accentCol = 0) {
+    static const uint8_t kMaps[6][7] = {
+        {0b1110111, 0b1010101, 0b1110111, 0b0000000, 0b1110111, 0b1010101, 0b1110111}, // 0 Overview: 4-tile grid
+        {0b0011100, 0b0111110, 0b1111111, 0b1111111, 0b0111110, 0b0000000, 0b0101010}, // 1 Weather: cloud + rain
+        {0b0001000, 0b0011100, 0b0111110, 0b0111110, 0b0111110, 0b0011100, 0b0000000}, // 2 Glass: raindrop
+        {0b0011111, 0b0010001, 0b0010001, 0b0010001, 0b0110011, 0b1110111, 0b0100010}, // 3 Lyrics: beamed music note
+        {0b0001000, 0b0001010, 0b0101010, 0b0101010, 0b1101011, 0b1101011, 0b1101011}, // 4 Music & sound: bars
+        {0b0100000, 0b1111111, 0b0100000, 0b0000100, 0b1111111, 0b0000100, 0b0010000}, // 5 System: sliders
+    };
+    const uint8_t* rows = kMaps[std::clamp(id, 0, 5)];
+    float u = std::max(1.0f, std::round(px));
+    float ox = std::round(origin.x), oy = std::round(origin.y);
+    for (int y = 0; y < 7; y++) {
+        for (int x = 0; x < 7; x++) {
+            if (!((rows[y] >> (6 - x)) & 1)) continue;
+            ImU32 c = mainCol;
+            if (accentCol && ((id == 1 && y == 6) || (id == 2 && x == 2 && y == 2) || (id == 3 && y == 0))) c = accentCol;
+            dl->AddRectFilled(ImVec2(ox + x * u, oy + y * u), ImVec2(ox + (x + 1) * u, oy + (y + 1) * u), c);
+        }
+    }
+}
+
+void PixelSparkle(ImDrawList* dl, ImVec2 c, float u, ImU32 col) {
+    float x = std::round(c.x), y = std::round(c.y), s = std::max(1.0f, std::round(u));
+    dl->AddRectFilled(ImVec2(x, y), ImVec2(x + s, y + s), col);
+}
 
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
@@ -81,35 +155,36 @@ void CreateRT() {
 
 void Style() {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 0; s.FrameRounding = 6; s.GrabRounding = 6; s.PopupRounding = 8; s.ChildRounding = 8; s.ScrollbarRounding = 8;
-    s.FramePadding = ImVec2(10, 6); s.ItemSpacing = ImVec2(8, 6); s.WindowPadding = ImVec2(18, 14);
-    s.GrabMinSize = 9; s.WindowBorderSize = 0; s.FrameBorderSize = 0; s.PopupBorderSize = 1; s.ScrollbarSize = 9;
+    s.WindowRounding = 0; s.FrameRounding = 0; s.GrabRounding = 0; s.PopupRounding = 0; s.ChildRounding = 0; s.ScrollbarRounding = 0;
+    s.FramePadding = ImVec2(10, 6); s.ItemSpacing = ImVec2(8, 6); s.WindowPadding = ImVec2(16, 12);
+    s.GrabMinSize = 9; s.WindowBorderSize = 0; s.FrameBorderSize = 1; s.PopupBorderSize = 1; s.ScrollbarSize = 7;
+    s.DisabledAlpha = 0.40f;
     ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg] = V4(kBg);
+    c[ImGuiCol_WindowBg] = ImVec4(0, 0, 0, 0);   // custom atmospheric indigo gradient painted on window drawlist
     c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_PopupBg] = V4(IM_COL32(24, 26, 32, 252));
+    c[ImGuiCol_PopupBg] = V4(IM_COL32(15, 19, 35, 254));
     c[ImGuiCol_Border] = V4(kLine);
     c[ImGuiCol_Text] = V4(kText);
     c[ImGuiCol_TextDisabled] = V4(kDim);
-    c[ImGuiCol_FrameBg] = V4(IM_COL32(27, 29, 35, 255));
-    c[ImGuiCol_FrameBgHovered] = V4(IM_COL32(35, 38, 46, 255));
-    c[ImGuiCol_FrameBgActive] = V4(IM_COL32(42, 45, 54, 255));
+    c[ImGuiCol_FrameBg] = V4(IM_COL32(19, 25, 45, 255));
+    c[ImGuiCol_FrameBgHovered] = V4(IM_COL32(27, 36, 66, 255));
+    c[ImGuiCol_FrameBgActive] = V4(IM_COL32(36, 48, 86, 255));
     c[ImGuiCol_SliderGrab] = V4(kAccent);
-    c[ImGuiCol_SliderGrabActive] = V4(kAccent);
-    c[ImGuiCol_CheckMark] = V4(kAccent);
-    c[ImGuiCol_Button] = V4(IM_COL32(30, 32, 39, 255));
-    c[ImGuiCol_ButtonHovered] = V4(IM_COL32(42, 45, 54, 255));
+    c[ImGuiCol_SliderGrabActive] = V4(kGold);
+    c[ImGuiCol_CheckMark] = V4(kGold);
+    c[ImGuiCol_Button] = V4(IM_COL32(21, 27, 48, 255));
+    c[ImGuiCol_ButtonHovered] = V4(IM_COL32(34, 44, 78, 255));
     c[ImGuiCol_ButtonActive] = V4(kAccentDeep);
-    c[ImGuiCol_Header] = V4(IM_COL32(34, 37, 45, 255));
-    c[ImGuiCol_HeaderHovered] = V4(IM_COL32(44, 47, 57, 255));
+    c[ImGuiCol_Header] = V4(IM_COL32(27, 35, 64, 255));
+    c[ImGuiCol_HeaderHovered] = V4(IM_COL32(38, 49, 88, 255));
     c[ImGuiCol_HeaderActive] = V4(kAccentDeep);
     c[ImGuiCol_Separator] = V4(kLine);
     c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
-    c[ImGuiCol_ScrollbarGrab] = V4(IM_COL32(44, 47, 56, 255));
-    c[ImGuiCol_ScrollbarGrabHovered] = V4(IM_COL32(60, 64, 75, 255));
-    c[ImGuiCol_ScrollbarGrabActive] = V4(IM_COL32(74, 78, 90, 255));
+    c[ImGuiCol_ScrollbarGrab] = V4(IM_COL32(43, 53, 88, 255));
+    c[ImGuiCol_ScrollbarGrabHovered] = V4(IM_COL32(66, 80, 132, 255));
+    c[ImGuiCol_ScrollbarGrabActive] = V4(kIconEdge);
     c[ImGuiCol_TextSelectedBg] = V4(Alpha(kAccent, 0.35f));
-    c[ImGuiCol_NavCursor] = V4(Alpha(kAccent, 0.8f));
+    c[ImGuiCol_NavCursor] = V4(Alpha(kIconEdge, 0.9f));
     s.ScaleAllSizes(g_sc);
 }
 
@@ -165,7 +240,7 @@ template <class T> bool DefaultOf(T* v, T& out) {
 }
 
 void TextAt(ImDrawList* dl, ImFont* f, ImVec2 p, ImU32 col, const char* text, const char* end = nullptr) {
-    dl->AddText(f, f->FontSize, p, col, text, end);
+    dl->AddText(f, f->FontSize, p, Fade(col), text, end);
 }
 ImVec2 Measure(ImFont* f, const char* text, const char* end = nullptr) { return f->CalcTextSizeA(f->FontSize, FLT_MAX, 0, text, end); }
 
@@ -194,9 +269,16 @@ void SectionHeader() {
     ImVec2 p = ImGui::GetCursorScreenPos();
     float w = ImGui::GetContentRegionAvail().x;
     ImVec2 ts = Measure(g_fMono, g_secTitle);
-    TextAt(dl, g_fMono, p, g_inAdv && !g_searching ? kDim : kAccent, g_secTitle);
-    dl->AddRectFilled(ImVec2(p.x + ts.x + S(10), p.y + ts.y * 0.5f), ImVec2(p.x + w, p.y + ts.y * 0.5f + S(1)), kLine);
-    ImGui::Dummy(ImVec2(w, ts.y + S(3)));
+    const bool warmSec = strstr(g_secTitle, "LYRIC") || strstr(g_secTitle, "MUSIC") || strstr(g_secTitle, "SOUND") || strstr(g_secTitle, "SUN");
+    ImU32 secCol = g_inAdv && !g_searching ? kDim : (warmSec ? kGold : kAccent);
+    // Crisp 4px stepped pixel pip before the section title
+    float py = std::round(p.y + ts.y * 0.5f - S(2));
+    dl->AddRectFilled(ImVec2(std::round(p.x), py), ImVec2(std::round(p.x + S(4)), py + std::round(S(4))), secCol);
+    TextAt(dl, g_fMono, ImVec2(p.x + S(10), p.y), secCol, g_secTitle);
+    float lx = std::round(p.x + S(10) + ts.x + S(10)), ly = std::round(p.y + ts.y * 0.5f);
+    dl->AddRectFilled(ImVec2(lx, ly), ImVec2(p.x + w, ly + S(1)), kLine);
+    dl->AddRectFilled(ImVec2(lx, ly), ImVec2(std::min(lx + S(12), p.x + w), ly + S(1)), Alpha(secCol, 0.6f));
+    ImGui::Dummy(ImVec2(w, ts.y + S(4)));
 }
 
 // A group of settings. Its heading appears with its first visible row. adv: the whole group is Advanced.
@@ -251,7 +333,7 @@ bool ResetGlyph(ImVec2 p, float h, const char* defText) {
     const bool hov = ImGui::IsItemHovered();
     const ImVec2 c(p.x + S(2) + (S(kRst) - S(2)) * 0.5f, p.y + h * 0.5f);
     const float r = S(5.0f);
-    ImU32 col = hov ? kText : kDim;
+    ImU32 col = Fade(hov ? kText : kDim);
     dl->PathArcTo(c, r, -0.5f, 4.4f, 16);
     dl->PathStroke(col, 0, S(1.5f));
     const ImVec2 e(c.x + std::cos(-0.5f) * r, c.y + std::sin(-0.5f) * r);       // arrow head where the arc starts
@@ -260,12 +342,13 @@ bool ResetGlyph(ImVec2 p, float h, const char* defText) {
     return clicked;
 }
 
-enum Unit { U_PCT, U_NUM, U_X, U_S, U_WIND };
+enum Unit { U_PCT, U_NUM, U_X, U_S, U_WIND, U_DEG };
 void FmtVal(char* b, size_t n, float v, Unit u) {
     switch (u) {
     case U_PCT: snprintf(b, n, "%d%%", (int)std::lround(v * 100)); break;
     case U_X: snprintf(b, n, "%.2fx", v); break;
     case U_S: snprintf(b, n, "%+.2f s", v); break;
+    case U_DEG: snprintf(b, n, "%d %c", (int)std::lround(std::fabs(v)), v < 0 ? 'S' : 'N'); break;
     case U_WIND: { int p = (int)std::lround(std::fabs(v) * 100); if (!p) snprintf(b, n, "calm"); else snprintf(b, n, "%d%% %s", p, v < 0 ? "left" : "right"); break; }
     default: snprintf(b, n, "%.2f", v);
     }
@@ -324,11 +407,21 @@ bool Slider(const char* label, float* v, float lo = 0, float hi = 1, Unit u = U_
     RowLabel(dl, p, h, label, x0 - p.x - S(10), hov || act || foc ? kText : kDim);
     const float t = Clamp01((*v - lo) / (hi - lo));
     const float kx = x0 + (x1 - x0) * t, ox = lo < 0 ? x0 + (x1 - x0) * Clamp01(-lo / (hi - lo)) : x0;
-    dl->AddRectFilled(ImVec2(x0, cy - S(1.5f)), ImVec2(x1, cy + S(1.5f)), kLine, S(2));
-    dl->AddRectFilled(ImVec2(std::min(ox, kx), cy - S(1.5f)), ImVec2(std::max(ox, kx), cy + S(1.5f)), act ? kAccent : Alpha(kAccent, hov ? 0.95f : 0.8f), S(2));
-    if (lo < 0) dl->AddRectFilled(ImVec2(ox - S(0.5f), cy - S(4)), ImVec2(ox + S(0.5f), cy + S(4)), kFaint);
-    dl->AddCircleFilled(ImVec2(kx, cy), S(act ? 6.5f : hov ? 6.0f : 5.0f), kBg, 24);
-    dl->AddCircleFilled(ImVec2(kx, cy), S(act ? 5.0f : hov ? 4.5f : 3.6f), act || hov ? IM_COL32(244, 238, 236, 255) : IM_COL32(206, 204, 208, 255), 24);
+    // Pixel-framed track trough + sky-blue -> ice-cyan fill with 1px white-ice specular top edge
+    PixelBox(dl, ImVec2(x0, cy - S(3.0f)), ImVec2(x1, cy + S(3.0f)), IM_COL32(17, 22, 42, 255), kLine, 0, 1.0f);
+    float fx0 = std::min(ox, kx), fx1 = std::max(ox, kx);
+    if (fx1 - fx0 > 1.0f) {
+        int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(ImVec2(fx0 + 1, cy - S(2.0f)), ImVec2(fx1, cy + S(2.0f)), Fade(IM_COL32_WHITE));
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(x0, cy), ImVec2(x1, cy), Fade(kIconEdge), Fade(act ? kGold : kIce));
+        dl->AddRectFilled(ImVec2(fx0 + 1, cy - S(2.0f)), ImVec2(fx1, cy - S(1.0f)), Fade(Alpha(kGlint, 0.35f)));
+    }
+    if (lo < 0) dl->AddRectFilled(ImVec2(std::round(ox), cy - S(5)), ImVec2(std::round(ox) + 1, cy + S(5)), Fade(kFaint));
+    // Raindrop-inspired pixel-notched thumb: cobalt border + ice/gold fill + crisp 1px top-left glint
+    const float kr0 = std::round(S(act ? 6.0f : hov ? 5.5f : 5.0f));
+    ImVec2 ka(std::round(kx - kr0), std::round(cy - kr0)), kb(std::round(kx + kr0), std::round(cy + kr0));
+    PixelBox(dl, ka, kb, act || hov ? kGold : kIce, kIconEdge, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(ka.x + S(2), ka.y + S(2)), ImVec2(ka.x + S(4), ka.y + S(4)), Fade(kGlint));
     char val[24];
     FmtVal(val, sizeof val, *v, u);
     ImVec2 ts = Measure(g_fMono, val);
@@ -344,8 +437,7 @@ bool Slider(const char* label, float* v, float lo = 0, float hi = 1, Unit u = U_
         ImGui::SetNextItemWidth(S(110));
         const bool pct = u == U_PCT || u == U_WIND;
         if (ImGui::InputFloat("##in", &buf, 0, 0, pct ? "%.0f" : "%.2f", ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll)) {
-            *v = std::clamp(FromTyped(buf, u), lo, hi);
-            changed = true;
+            if (std::isfinite(buf)) { *v = std::clamp(FromTyped(buf, u), lo, hi); changed = true; }
             ImGui::CloseCurrentPopup();
         }
         ImGui::SameLine();
@@ -396,12 +488,16 @@ bool Toggle(const char* label, bool* v, const char* tip = nullptr) {
     float a = st->GetFloat(id, *v ? 1.0f : 0.0f);
     a = Approach(a, *v ? 1.0f : 0.0f, 18.0f, ImGui::GetIO().DeltaTime);
     st->SetFloat(id, a);
-    const float cy = p.y + h * 0.5f, sw = S(32), sh = S(17), sx = p.x + cw - sw;
+    const float cy = p.y + h * 0.5f, sw = S(36), sh = S(18), sx = p.x + cw - sw;
     RowLabel(dl, p, h, label, sx - p.x - S(14), hov || *v || foc ? kText : kDim);
-    ImVec4 off = V4(IM_COL32(40, 43, 52, 255)), on = V4(kAccent);
+    ImVec4 off = V4(IM_COL32(22, 28, 50, 255)), on = V4(kAccent);
     ImU32 track = ImGui::ColorConvertFloat4ToU32(ImVec4(Lerp(off.x, on.x, a), Lerp(off.y, on.y, a), Lerp(off.z, on.z, a), 1));
-    dl->AddRectFilled(ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f), track, sh * 0.5f);
-    dl->AddCircleFilled(ImVec2(sx + sh * 0.5f + (sw - sh) * a, cy), sh * 0.5f - S(2.5f), IM_COL32(244, 240, 238, 255), 20);
+    PixelBox(dl, ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f), track, *v ? kIconEdge : kLine, *v ? Alpha(kGlint, 0.35f) : 0, 2.0f);
+    const float kx = sx + sh * 0.5f + (sw - sh) * a;
+    const float kr = std::round(sh * 0.5f - S(3.0f));
+    ImVec2 ka(std::round(kx - kr), std::round(cy - kr)), kb(std::round(kx + kr), std::round(cy + kr));
+    PixelBox(dl, ka, kb, *v ? kGold : IM_COL32(204, 214, 238, 255), *v ? kIconEdge : kFaint, 0, 1.0f);
+    dl->AddRectFilled(ImVec2(ka.x + S(2), ka.y + S(2)), ImVec2(ka.x + S(3.5f), ka.y + S(3.5f)), Fade(kGlint));
     if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     FocusRing(p, ImVec2(p.x + cw, p.y + h));
     if (differs && !changed && ResetGlyph(ImVec2(p.x + cw, p.y), h, def ? "on" : "off")) { *v = def; changed = true; }
@@ -457,6 +553,7 @@ bool ColorRow(const char* label, float* rgb, const char* tip = nullptr) {
     ImGui::SetCursorScreenPos(ImVec2(p.x + w * g_labelFrac, p.y + S(1)));
     changed |= ImGui::ColorEdit3("##col", rgb, ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
     Tip(tip);
+    if (differs && !changed && ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) { memcpy(rgb, def, sizeof def); changed = true; }
     if (differs && !changed && ResetGlyph(ImVec2(p.x + cw, p.y), h, "pink")) { memcpy(rgb, def, sizeof def); changed = true; }
     ImGui::PopID();
     return changed;
@@ -478,10 +575,10 @@ int Segments(const char* const* names, int n, int active) {
         FocusRing(a, b);
         ImGui::PopID();
         bool on = i == active;
-        dl->AddRectFilled(a, b, on ? kAccentDeep : hov ? IM_COL32(36, 39, 47, 255) : kPanel, h * 0.5f);
-        dl->AddRect(a, b, on ? kAccent : kLine, h * 0.5f);
+        PixelBox(dl, a, b, on ? kAccentDeep : hov ? kPanelHi : kPanel, on ? kIconEdge : kLine, on ? Alpha(kIce, 0.45f) : 0, 2.0f);
+        if (on) dl->AddRectFilled(ImVec2(a.x + S(3), b.y - S(3)), ImVec2(b.x - S(3), b.y - S(1.5f)), kGold);
         ImVec2 ts = Measure(g_fText, names[i]);
-        TextAt(dl, g_fText, ImVec2(a.x + (bw - ts.x) * 0.5f, a.y + (h - ts.y) * 0.5f - S(1)), on || hov ? kText : kDim, names[i]);
+        TextAt(dl, g_fText, ImVec2(a.x + (bw - ts.x) * 0.5f, a.y + (h - ts.y) * 0.5f - S(1)), on ? kText : hov ? kText : kDim, names[i]);
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h + S(4)));
@@ -526,7 +623,7 @@ struct TileRng {
 };
 
 void PaintWeather(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const Settings& k, uint32_t seed, float time, float glow) {
-    const float w = p1.x - p0.x, h = p1.y - p0.y, r = S(8);
+    const float w = p1.x - p0.x, h = p1.y - p0.y, r = S(1.5f);
     // sky: darker when overcast, colder with snow, greyer with fog
     float dark = Clamp01(k.darkness * 1.6f), cold = Clamp01(k.snow), grey = Clamp01(k.haze + k.fog * 0.6f);
     auto mix = [](ImVec4 a, ImVec4 b, float t) { return ImVec4(Lerp(a.x, b.x, t), Lerp(a.y, b.y, t), Lerp(a.z, b.z, t), 1); };
@@ -541,6 +638,13 @@ void PaintWeather(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const Settings& k, uint3
 
     dl->PushClipRect(ImVec2(p0.x + S(1), p0.y + S(1)), ImVec2(p1.x - S(1), p1.y - S(1)), true);
     TileRng rng{seed * 2654435761u | 1u};
+    // rolling storm clouds along top edge
+    if (k.stormClouds > 0.05f) {
+        float ca = Clamp01(k.stormClouds);
+        dl->AddRectFilledMultiColor(p0, ImVec2(p1.x, p0.y + h * (0.28f + 0.16f * ca)),
+                                    IM_COL32(16, 20, 30, (int)(200 * ca)), IM_COL32(16, 20, 30, (int)(200 * ca)),
+                                    IM_COL32(28, 34, 48, 0), IM_COL32(28, 34, 48, 0));
+    }
     // banks of fog
     for (int i = 0; i < 4 && grey > 0.05f; i++) {
         float y = p0.y + h * (0.2f + 0.22f * i) + std::sin(time * 0.3f + i * 1.7f) * S(2);
@@ -554,6 +658,34 @@ void PaintWeather(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const Settings& k, uint3
                        {p0.x + w * 0.58f, p0.y + h * 0.58f}, {p0.x + w * 0.63f, p0.y + h * 0.60f}};
         dl->AddPolyline(b, 5, IM_COL32(190, 205, 255, (int)(60 * flick)), 0, S(4));
         dl->AddPolyline(b, 5, IM_COL32(245, 240, 225, (int)(235 * flick)), 0, S(1.3f));
+    }
+    // ground fog
+    if (k.groundFog > 0.05f) {
+        dl->AddRectFilledMultiColor(ImVec2(p0.x, p1.y - h * (0.35f + 0.2f * k.groundFog)), p1, IM_COL32(225, 215, 205, 0), IM_COL32(225, 215, 205, 0),
+                                    IM_COL32(236, 224, 208, (int)(190 * k.groundFog)), IM_COL32(236, 224, 208, (int)(190 * k.groundFog)));
+    }
+    // the sun breaking through: shafts from the upper left + faint rainbow arc on wet glass
+    if (k.sun > 0.05f) {
+        for (int i = 0; i < 4; i++) {
+            float x1 = p0.x + w * (0.25f + 0.2f * i) + std::sin(time * 0.4f + i) * S(3);
+            ImVec2 q[4] = {ImVec2(p0.x - S(4), p0.y - S(4)), ImVec2(p0.x + S(8), p0.y - S(4)), ImVec2(x1 + w * 0.12f, p1.y), ImVec2(x1, p1.y)};
+            dl->AddConvexPolyFilled(q, 4, IM_COL32(255, 226, 170, (int)(26 * k.sun)));
+        }
+        if (k.glass > 0.18f) {
+            ImVec2 rc(p0.x + w * 0.78f, p1.y + h * 0.25f);
+            float rr = h * 0.85f;
+            dl->PathArcTo(rc, rr, 3.65f, 4.95f, 16);
+            dl->PathStroke(IM_COL32(255, 170, 120, (int)(45 * k.sun)), 0, S(2.0f));
+            dl->PathArcTo(rc, rr - S(2.0f), 3.65f, 4.95f, 16);
+            dl->PathStroke(IM_COL32(130, 210, 255, (int)(45 * k.sun)), 0, S(2.0f));
+        }
+    }
+    // hail
+    int nHail = (int)(k.hail * 20);
+    for (int i = 0; i < nHail; i++) {
+        float x = p0.x + rng.F() * w, fall = S(120 + 120 * rng.F());
+        float y = p0.y + std::fmod(rng.F() * h + time * fall, h);
+        dl->AddCircleFilled(ImVec2(x, y), S(1.1f + 1.4f * k.hailSize * rng.F()), IM_COL32(236, 244, 255, 235), 8);
     }
     // rain in the air
     int nRain = (int)(k.rain * 34);
@@ -585,6 +717,19 @@ void PaintWeather(ImDrawList* dl, ImVec2 p0, ImVec2 p1, const Settings& k, uint3
         dl->AddCircleFilled(ImVec2(x, y), rad, IM_COL32(248, 250, 255, 120 + (int)(120 * z)), 8);
     }
     if (k.snow > 0.3f) dl->AddRectFilled(ImVec2(p0.x, p1.y - S(3) - S(3) * k.snowPile), p1, IM_COL32(240, 244, 252, 235));
+    // frost corners on cold foggy snow presets
+    if (k.snow > 0.15f && k.fog > 0.15f) {
+        int fa = (int)(Clamp01(k.snow * k.fog * 2.5f) * 95);
+        dl->AddTriangleFilled(p0, ImVec2(p0.x + S(16), p0.y), ImVec2(p0.x, p0.y + S(14)), IM_COL32(215, 234, 255, fa));
+        dl->AddTriangleFilled(ImVec2(p1.x, p0.y), ImVec2(p1.x - S(16), p0.y), ImVec2(p1.x, p0.y + S(14)), IM_COL32(215, 234, 255, fa));
+    }
+    // glossy wet sill reflection band along bottom edge
+    if (k.reflect > 0.45f && k.snow < 0.1f) {
+        int ra = (int)(Clamp01((k.reflect - 0.35f) * 1.4f) * 68);
+        dl->AddRectFilledMultiColor(ImVec2(p0.x, p1.y - S(9)), p1,
+                                    IM_COL32(140, 175, 220, 0), IM_COL32(140, 175, 220, 0),
+                                    IM_COL32(140, 175, 220, ra), IM_COL32(140, 175, 220, ra));
+    }
     // soft focus and darkness at the bottom, so the name always reads
     dl->AddRectFilledMultiColor(ImVec2(p0.x, p1.y - h * 0.5f), p1, IM_COL32(8, 9, 12, 0), IM_COL32(8, 9, 12, 0), IM_COL32(8, 9, 12, 165), IM_COL32(8, 9, 12, 165));
     dl->PopClipRect();
@@ -608,11 +753,18 @@ TileResult Tile(const char* id, const char* name, const Settings& look, bool act
     float tt = st->GetFloat(gid + 1, seed * 0.37f) + ImGui::GetIO().DeltaTime * (0.12f + 0.88f * g);
     st->SetFloat(gid + 1, tt);
     PaintWeather(dl, p0, p1, look, seed, tt, g);
-    if (held) dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 50), S(8));
-    ImU32 border = active ? kAccent : edited ? Alpha(kAccent, 0.55f) : Alpha(IM_COL32(255, 255, 255, 255), 0.07f + 0.16f * g);
-    dl->AddRect(p0, p1, border, S(8), 0, S(active ? 1.6f : 1.0f));
-    if (active) dl->AddCircleFilled(ImVec2(p1.x - S(10), p0.y + S(10)), S(3), kAccent, 12);
-    else if (edited) dl->AddCircle(ImVec2(p1.x - S(10), p0.y + S(10)), S(3), kAccent, 12, S(1.3f));   // hollow: changed since this preset
+    if (held) dl->AddRectFilled(p0, p1, IM_COL32(8, 12, 28, 70));
+    // Crisp pixel-notched tile frame matching the cobalt icon outline + pixel-gold active pip
+    ImU32 border = active ? kIconEdge : edited ? Alpha(kGold, 0.78f) : (hov ? kAccent : Alpha(kLine, 0.95f));
+    PixelBox(dl, p0, p1, 0, border, active || hov ? Alpha(kIce, 0.45f) : 0, 2.0f);
+    if (active) {
+        // Double cobalt outer step + golden pixel gem in top-right
+        dl->AddRect(ImVec2(p0.x + 1, p0.y + 1), ImVec2(p1.x - 1, p1.y - 1), Alpha(kIconEdge, 0.85f));
+        dl->AddRectFilled(ImVec2(p1.x - S(12), p0.y + S(6)), ImVec2(p1.x - S(6), p0.y + S(12)), kGold);
+        dl->AddRectFilled(ImVec2(p1.x - S(11), p0.y + S(7)), ImVec2(p1.x - S(9), p0.y + S(9)), kGlint);
+    } else if (edited) {
+        dl->AddRect(ImVec2(p1.x - S(12), p0.y + S(6)), ImVec2(p1.x - S(6), p0.y + S(12)), kGold, 0, 0, S(1.3f));
+    }
     ImVec2 ts = Measure(g_fText, name);
     float maxW = size.x - S(16);
     const char* end = name + strlen(name);
@@ -692,8 +844,7 @@ void PresetGrid(Settings& s, bool& changed) {
         bool hov = ImGui::IsItemHovered();
         FocusRing(p0, p1);
         Tip("Saves the weather as it is now under a name you choose. Saved presets appear here; right-click one to overwrite or delete it.");
-        dl->AddRectFilled(p0, p1, hov ? IM_COL32(28, 30, 37, 255) : IM_COL32(19, 21, 26, 255), S(8));
-        dl->AddRect(p0, p1, hov ? Alpha(kAccent, 0.8f) : kLine, S(8), 0, S(1));
+        PixelBox(dl, p0, p1, hov ? kPanelHi : kPanel, hov ? kIconEdge : kLine, hov ? Alpha(kIce, 0.35f) : 0, 2.0f);
         const char* t = "save current weather as a preset";
         ImVec2 ts = Measure(g_fMono, t);
         if (ts.x > ssize.x - S(40)) { t = "save current"; ts = Measure(g_fMono, t); }
@@ -716,11 +867,10 @@ void PresetGrid(Settings& s, bool& changed) {
         ImGui::SameLine();
         if ((ImGui::Button("Save") || enter) && g_saveName[0]) {
             if (s.SaveUserPreset(g_saveName)) {
-                Settings probe;
                 auto names = Settings::UserPresets();
-                // the stored name is the cleaned one; pick it up from disk
-                for (auto& nm : names) if (_stricmp(nm.c_str(), g_saveName) == 0) s.userPreset = nm;
-                if (s.userPreset.empty() && !names.empty()) s.userPreset = g_saveName;
+                std::string matched;
+                for (auto& nm : names) if (_stricmp(nm.c_str(), g_saveName) == 0) { matched = nm; break; }
+                s.userPreset = matched.empty() ? std::string(g_saveName) : matched;
                 s.preset = -1;
                 g_userDirty = true;
                 changed = true;
@@ -730,20 +880,40 @@ void PresetGrid(Settings& s, bool& changed) {
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar();
+    // The share code buttons live right next to the preset grid in a compact, unobtrusive bar
+    {
+        static std::string msg;
+        static double msgAt = -100;
+        ImGui::Dummy(ImVec2(0, S(2)));
+        if (ImGui::Button("Copy share code")) {
+            ImGui::SetClipboardText(s.ShareCode().c_str());
+            msg = "Copied! Paste on another PC or send to a friend."; msgAt = ImGui::GetTime();
+        }
+        Tip("Copies this weather as a short code you can send to somebody. Lyrics, sound and behaviour are not part of it.");
+        ImGui::SameLine();
+        if (ImGui::Button("Paste share code")) {
+            const char* clip = ImGui::GetClipboardText();
+            std::string err;
+            if (clip && s.ApplyShareCode(clip, &err)) { msg = "Weather imported."; changed = true; }
+            else msg = err.empty() ? "The clipboard is empty." : err;
+            msgAt = ImGui::GetTime();
+        }
+        Tip("Sets the weather from a code copied from overcast. Nothing changes if the code is not valid.");
+        if (ImGui::GetTime() - msgAt < 8) { ImGui::SameLine(); ImGui::TextColored(V4(kGold), "%s", msg.c_str()); }
+    }
 }
 
 // The one control that matters most: how much the weather is allowed to get in the way.
 bool Viewability(float* v) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImGuiIO& io = ImGui::GetIO();
-    const float w = ImGui::GetContentRegionAvail().x, h = S(54);
+    const float w = ImGui::GetContentRegionAvail().x, h = S(64);
     const ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::InvisibleButton("##view", ImVec2(w, h));
     const bool hov = ImGui::IsItemHovered(), act = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    Tip("How much the weather may get in the way. Left: full cinematic weather. Right: the desktop stays easy to read. Applies at once.");
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), kPanel, S(10));
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), hov || act ? IM_COL32(56, 60, 71, 255) : kLine, S(10));
-    const float x0 = p.x + S(16), x1 = p.x + w - S(16), ty = p.y + S(36);
+    Tip("How much the weather may get in the way. Left: full cinematic weather. Right: desktop stays clear and easy to read. Applies at once.");
+    PixelBox(dl, p, ImVec2(p.x + w, p.y + h), kPanel, hov || act ? kIconEdge : kLine, Alpha(kIce, hov || act ? 0.45f : 0.16f), 2.0f);
+    const float x0 = p.x + S(16), x1 = p.x + w - S(16), ty = p.y + S(34);
     bool changed = false;
     if (hov && ImGui::IsMouseDoubleClicked(0)) { *v = g_def.clarity; changed = true; g_holdId = ImGui::GetItemID(); }
     else if (act && g_holdId != ImGui::GetItemID()) {
@@ -766,18 +936,27 @@ bool Viewability(float* v) {
     ImVec2 ts = Measure(g_fMono, val);
     TextAt(dl, g_fMono, ImVec2(x1 - ts.x, p.y + S(11)), kDim, val);
 
-    // the track itself shows what the control does: a dense, dark veil on the left that thins out to clear
+    // the track itself shows what the control does: deep storm indigo -> sky-blue -> ice-cyan -> sunlit pixel gold
     const float th = S(8), kx = x0 + (x1 - x0) * *v;
-    dl->AddRectFilled(ImVec2(x0, ty - th * 0.5f), ImVec2(x1, ty + th * 0.5f), IM_COL32(30, 32, 39, 255), th * 0.5f);
-    int v0 = dl->VtxBuffer.Size;
-    dl->AddRectFilled(ImVec2(x0, ty - th * 0.5f), ImVec2(std::max(kx, x0 + th), ty + th * 0.5f), IM_COL32_WHITE, th * 0.5f);
-    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(x0, ty), ImVec2(x1, ty), kAccentDeep, IM_COL32(236, 150, 140, 255));
-    for (int i = 1; i < 4; i++) {
-        float x = x0 + (x1 - x0) * i / 4.0f;
-        dl->AddRectFilled(ImVec2(x - S(0.5f), ty + th * 0.5f + S(3)), ImVec2(x + S(0.5f), ty + th * 0.5f + S(6)), kFaint);
+    PixelBox(dl, ImVec2(x0, ty - th * 0.5f), ImVec2(x1, ty + th * 0.5f), IM_COL32(15, 20, 38, 255), kLine, 0, 1.0f);
+    if (kx > x0 + 2) {
+        int v0 = dl->VtxBuffer.Size;
+        dl->AddRectFilled(ImVec2(x0 + 1, ty - th * 0.5f + 1), ImVec2(std::max(kx, x0 + th), ty + th * 0.5f - 1), IM_COL32_WHITE);
+        ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(x0, ty), ImVec2(x1, ty), kIconEdge, kGold);
+        dl->AddRectFilled(ImVec2(x0 + 1, ty - th * 0.5f + 1), ImVec2(std::max(kx, x0 + th), ty - th * 0.5f + 2), Alpha(kGlint, 0.35f));
     }
-    dl->AddCircleFilled(ImVec2(kx, ty), S(act ? 9.5f : 8.5f), kBg, 28);
-    dl->AddCircleFilled(ImVec2(kx, ty), S(act ? 7.5f : hov ? 7.0f : 6.2f), IM_COL32(246, 242, 240, 255), 28);
+    for (int i = 1; i < 4; i++) {
+        float x = std::round(x0 + (x1 - x0) * i / 4.0f);
+        dl->AddRectFilled(ImVec2(x, ty + th * 0.5f + S(3)), ImVec2(x + 1, ty + th * 0.5f + S(6)), kFaint);
+    }
+    const float kr = std::round(S(act ? 8.0f : hov ? 7.5f : 6.5f));
+    ImVec2 ka(std::round(kx - kr), std::round(ty - kr)), kb(std::round(kx + kr), std::round(ty + kr));
+    PixelBox(dl, ka, kb, kGold, kIconEdge, 0, 2.0f);
+    dl->AddRectFilled(ImVec2(ka.x + S(2.5f), ka.y + S(2.5f)), ImVec2(ka.x + S(5.0f), ka.y + S(5.0f)), kGlint);
+    // Clear left/right endpoint labels so direction is immediately self-explanatory
+    TextAt(dl, g_fMono, ImVec2(x0, p.y + h - S(17)), kFaint, "more weather");
+    ImVec2 rsz = Measure(g_fMono, "clear desktop");
+    TextAt(dl, g_fMono, ImVec2(x1 - rsz.x, p.y + h - S(17)), kFaint, "clear desktop");
     if (hov && !act) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
     return changed;
 }
@@ -818,98 +997,139 @@ ComPtr<ID3D11ShaderResourceView> DecodeImage(const BYTE* data, size_t size, ID3D
     return srv;
 }
 
-ID3D11ShaderResourceView* LogoSrv() {
-    static ComPtr<ID3D11ShaderResourceView> srv;
-    static bool tried = false;
-    if (tried || !g_uiDevice) return srv.Get();
-    tried = true;
+ComPtr<ID3D11ShaderResourceView> g_logoSrv;
+int g_logoScale = 0;
+
+// Pre-scales the 32x32 pixel-art logo with nearest-neighbor on CPU once per integer scale (no per-frame D3D callback).
+ID3D11ShaderResourceView* LogoSrv(int k) {
+    if (!g_uiDevice) return nullptr;
+    if (g_logoSrv && g_logoScale == k) return g_logoSrv.Get();
+    g_logoSrv.Reset(); g_logoScale = k;
     HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(2), RT_RCDATA);
     HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
-    if (const BYTE* data = g ? (const BYTE*)LockResource(g) : nullptr) srv = DecodeImage(data, SizeofResource(nullptr, r), g_uiDevice);
-    return srv.Get();
+    const BYTE* data = g ? (const BYTE*)LockResource(g) : nullptr;
+    if (!data) return nullptr;
+    DWORD size = SizeofResource(nullptr, r);
+    ComPtr<IWICImagingFactory> wic; ComPtr<IWICStream> st; ComPtr<IWICBitmapDecoder> dec; ComPtr<IWICBitmapFrameDecode> fr; ComPtr<IWICFormatConverter> cv;
+    UINT w = 0, h = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+        FAILED(wic->CreateStream(&st)) || FAILED(st->InitializeFromMemory((BYTE*)data, size)) ||
+        FAILED(wic->CreateDecoderFromStream(st.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) || FAILED(dec->GetFrame(0, &fr)) ||
+        FAILED(wic->CreateFormatConverter(&cv)) ||
+        FAILED(cv->Initialize(fr.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(cv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 512 || h > 512)
+        return nullptr;
+    std::vector<uint32_t> src((size_t)w * h);
+    if (FAILED(cv->CopyPixels(nullptr, w * 4, (UINT)(src.size() * 4), (BYTE*)src.data()))) return nullptr;
+    UINT ow = w * (UINT)k, oh = h * (UINT)k;
+    std::vector<uint32_t> dst((size_t)ow * oh);
+    for (UINT y = 0; y < oh; y++)
+        for (UINT x = 0; x < ow; x++)
+            dst[(size_t)y * ow + x] = src[(size_t)(y / k) * w + (x / k)];
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = ow; d.Height = oh; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{dst.data(), ow * 4, 0};
+    ComPtr<ID3D11Texture2D> tex;
+    if (SUCCEEDED(g_uiDevice->CreateTexture2D(&d, &sd, &tex))) g_uiDevice->CreateShaderResourceView(tex.Get(), nullptr, &g_logoSrv);
+    return g_logoSrv.Get();
 }
 
-// The pixel-art logo, pixel-sharp: whole multiples of its 32 px, sampled nearest (ImGui samples smoothly otherwise).
-// Returns the size it was drawn at.
 float DrawLogo(ImDrawList* dl, ImVec2 centre) {
-    ID3D11ShaderResourceView* logo = LogoSrv();
+    const int k = std::max(1, (int)std::floor(g_sc + 0.25f));
+    ID3D11ShaderResourceView* logo = LogoSrv(k);
     if (!logo) return 0;
-    const float k = (float)std::max(1, (int)std::floor(g_sc + 0.25f)), sz = 32 * k;
+    const float sz = 32.0f * k;
     ImVec2 a(std::round(centre.x - sz * 0.5f), std::round(centre.y - sz * 0.5f));
-    dl->AddCallback([](const ImDrawList*, const ImDrawCmd*) {
-        auto* rs = (ImGui_ImplDX11_RenderState*)ImGui::GetPlatformIO().Renderer_RenderState;
-        static ComPtr<ID3D11SamplerState> point;
-        static ID3D11Device* made = nullptr;
-        if (!rs) return;
-        if (made != rs->Device) {
-            D3D11_SAMPLER_DESC d{};
-            d.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-            d.AddressU = d.AddressV = d.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-            d.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
-            point.Reset();
-            rs->Device->CreateSamplerState(&d, &point);
-            made = rs->Device;
-        }
-        rs->DeviceContext->PSSetSamplers(0, 1, point.GetAddressOf());
-    }, nullptr);
     dl->AddImage((ImTextureID)logo, a, ImVec2(a.x + sz, a.y + sz));
-    dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
     return sz;
 }
 
 void Header(float fps, bool& paused) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float w = ImGui::GetContentRegionAvail().x, h = S(44);
+    const float w = ImGui::GetContentRegionAvail().x, h = S(54);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    // the app icon itself (res/overcast_32.png, built into the exe)
-    float lw = DrawLogo(dl, ImVec2(p.x + S(15), p.y + S(15)));
-    TextAt(dl, g_fTitle, ImVec2(p.x + std::max(S(38), S(15) + lw * 0.5f + S(8)), p.y + S(15) - g_fTitle->FontSize * 0.5f - S(1)), kText, "overcast");
+    const float midY = p.y + S(22);
 
-    // live / paused pill on the right
+    // Subtle atmospheric cobalt glow & tiny icon-matched pixel flecks behind the brand header
+    dl->AddRectFilledMultiColor(ImVec2(p.x - S(16), p.y - S(12)), ImVec2(p.x + w + S(16), p.y + h - S(6)),
+                                IM_COL32(28, 40, 86, 52), IM_COL32(18, 24, 52, 24),
+                                IM_COL32(10, 13, 24, 0), IM_COL32(10, 13, 24, 0));
+    PixelSparkle(dl, ImVec2(p.x + S(52), p.y + S(4)), S(2), Alpha(kGold, 0.7f));
+    PixelSparkle(dl, ImVec2(p.x + S(156), p.y + S(9)), S(2), Alpha(kAccent, 0.55f));
+    PixelSparkle(dl, ImVec2(p.x + S(170), p.y + S(26)), S(2), Alpha(kGold, 0.45f));
+
+    // Crisp pixel-art app icon in a subtle cobalt-outlined frame
+    const ImVec2 ib0(p.x, p.y + S(3)), ib1(p.x + S(38), p.y + S(41));
+    PixelBox(dl, ib0, ib1, IM_COL32(14, 19, 38, 255), Alpha(kIconEdge, 0.85f), Alpha(kIce, 0.35f), 2.0f);
+    DrawLogo(dl, ImVec2((ib0.x + ib1.x) * 0.5f, (ib0.y + ib1.y) * 0.5f));
+
+    const float titleX = ib1.x + S(12);
+    TextAt(dl, g_fTitle, ImVec2(titleX, midY - g_fTitle->FontSize * 0.5f - S(2)), kText, "overcast");
+    const float verX = titleX + Measure(g_fTitle, "overcast").x + S(8);
+    const char* ver = "v" OVERCAST_VERSION;
+    ImVec2 vs = Measure(g_fMono, ver);
+    ImVec2 vb0(verX, midY - vs.y * 0.5f - S(2)), vb1(verX + vs.x + S(10), midY + vs.y * 0.5f + S(2));
+    PixelBox(dl, vb0, vb1, IM_COL32(24, 30, 56, 255), Alpha(kGold, 0.45f), 0, 1.0f);
+    TextAt(dl, g_fMono, ImVec2(vb0.x + S(5), vb0.y + S(2)), kGold, ver);
+
+    // live / paused pixel-beveled status pill with animated falling raindrop glyph
     const char* label = paused ? "paused" : "live";
     ImVec2 ts = Measure(g_fMono, label);
-    float bw = ts.x + S(34), bh = S(24);
-    ImVec2 b0(p.x + w - bw, p.y + S(15) - bh * 0.5f), b1(p.x + w, p.y + S(15) + bh * 0.5f);
+    float bw = ts.x + S(34), bh = S(26);
+    ImVec2 b0(p.x + w - bw, midY - bh * 0.5f), b1(p.x + w, midY + bh * 0.5f);
     ImGui::SetCursorScreenPos(b0);
     if (ImGui::InvisibleButton("##pause", ImVec2(bw, bh))) paused = !paused;
     bool hov = ImGui::IsItemHovered();
     FocusRing(b0, b1);
-    dl->AddRectFilled(b0, b1, hov ? IM_COL32(34, 37, 45, 255) : kPanel, bh * 0.5f);
-    dl->AddRect(b0, b1, kLine, bh * 0.5f);
-    float pulse = paused ? 0.5f : 0.65f + 0.35f * std::sin((float)ImGui::GetTime() * 2.4f);
-    dl->AddCircleFilled(ImVec2(b0.x + S(13), (b0.y + b1.y) * 0.5f), S(3.2f), paused ? kFaint : Alpha(IM_COL32(112, 196, 138, 255), pulse), 12);
-    TextAt(dl, g_fMono, ImVec2(b0.x + S(23), (b0.y + b1.y) * 0.5f - ts.y * 0.5f), paused ? kDim : kText, label);
+    PixelBox(dl, b0, b1, hov ? kPanelHi : kPanel, paused ? kLine : kIconEdge, paused ? 0 : Alpha(kIce, 0.4f), 2.0f);
+    // Miniature icon-style raindrop indicator (shifts 1px vertically when live)
+    float dropOff = paused ? 0.0f : std::floor(std::fmod((float)ImGui::GetTime() * 2.5f, 2.0f)) * S(1.0f);
+    float dx = std::round(b0.x + S(12)), dy = std::round(midY - S(4) + dropOff);
+    ImU32 dCol = paused ? kFaint : kIce;
+    dl->AddRectFilled(ImVec2(dx + S(1), dy), ImVec2(dx + S(3), dy + S(7)), dCol);
+    dl->AddRectFilled(ImVec2(dx, dy + S(2)), ImVec2(dx + S(4), dy + S(5)), paused ? kFaint : kAccent);
+    if (!paused) dl->AddRectFilled(ImVec2(dx + S(1), dy + S(2)), ImVec2(dx + S(2), dy + S(3)), kGlint);
+    TextAt(dl, g_fMono, ImVec2(b0.x + S(22), midY - ts.y * 0.5f), paused ? kDim : kText, label);
     if (hov) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); ImGui::SetTooltip(paused ? "Resume the weather (Ctrl + Alt + W)" : "Pause the weather (Ctrl + Alt + W)"); }
+
     char f[24]; snprintf(f, sizeof f, "%.0f fps", fps);
     ImVec2 fs = Measure(g_fMono, f);
     const float fx = b0.x - fs.x - S(12);
-    TextAt(dl, g_fMono, ImVec2(fx, (b0.y + b1.y) * 0.5f - fs.y * 0.5f), kDim, f);
+    TextAt(dl, g_fMono, ImVec2(fx, midY - fs.y * 0.5f), kDim, f);
 
-    // search box: filters every setting on every page by name
-    const float sw = std::clamp(fx - S(16) - (p.x + S(190)), S(120), S(300)), sh = S(28);
-    ImGui::SetCursorScreenPos(ImVec2(fx - S(16) - sw, p.y + S(15) - sh * 0.5f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, sh * 0.5f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(14), S(5)));
+    // pixel-framed search box: filters every setting on every page by name
+    const float sw = std::clamp(fx - S(16) - (vb1.x + S(18)), S(130), S(300)), sh = S(28);
+    ImGui::SetCursorScreenPos(ImVec2(fx - S(16) - sw, midY - sh * 0.5f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(S(11), S(5)));
     ImGui::PushStyleColor(ImGuiCol_FrameBg, V4(kPanel));
     ImGui::SetNextItemWidth(sw);
     if (g_focusSearch) { ImGui::SetKeyboardFocusHere(); g_focusSearch = false; }
     ImGui::InputTextWithHint("##search", "Search settings  (Ctrl+F)", g_query, sizeof g_query);
     ImGui::PopStyleColor();
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
     const ImVec2 q0 = ImGui::GetItemRectMin(), q1 = ImGui::GetItemRectMax();
-    if (ImGui::IsItemActive()) dl->AddRect(q0, q1, Alpha(kAccent, 0.6f), sh * 0.5f);
-    else dl->AddRect(q0, q1, kLine, sh * 0.5f);
+    PixelBox(dl, q0, q1, 0, ImGui::IsItemActive() ? kIconEdge : kLine, ImGui::IsItemActive() ? Alpha(kIce, 0.4f) : 0, 2.0f);
     if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_Escape)) { g_query[0] = 0; ImGui::ClearActiveID(); }
-    if (g_query[0]) {                                                   // a small x that clears it
+    if (g_query[0]) {
         ImGui::SetCursorScreenPos(ImVec2(q1.x - S(26), q0.y));
         if (ImGui::InvisibleButton("##clearq", ImVec2(S(26), sh))) { g_query[0] = 0; ImGui::ClearActiveID(); }
         const bool ch = ImGui::IsItemHovered();
         const ImVec2 m(q1.x - S(15), (q0.y + q1.y) * 0.5f);
-        const ImU32 xc = ch ? kText : kDim;
+        const ImU32 xc = ch ? kGold : kDim;
         dl->AddLine(ImVec2(m.x - S(3.5f), m.y - S(3.5f)), ImVec2(m.x + S(3.5f), m.y + S(3.5f)), xc, S(1.4f));
         dl->AddLine(ImVec2(m.x - S(3.5f), m.y + S(3.5f)), ImVec2(m.x + S(3.5f), m.y - S(3.5f)), xc, S(1.4f));
         if (ch) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
+
+    // Crisp cobalt header divider with subtle sky-blue pixel accent under the icon
+    const float divY = std::round(p.y + h - S(6));
+    dl->AddRectFilled(ImVec2(p.x, divY), ImVec2(p.x + w, divY + S(1)), kLine);
+    dl->AddRectFilled(ImVec2(p.x, divY), ImVec2(p.x + S(38), divY + S(1)), kIconEdge);
+    dl->AddRectFilled(ImVec2(p.x + S(42), divY), ImVec2(p.x + S(50), divY + S(1)), kGold);
+
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
     ImGui::Dummy(ImVec2(w, 0));
 }
@@ -917,29 +1137,53 @@ void Header(float fps, bool& paused) {
 const char* kPageNames[kPages] = {"Overview", "Weather", "Glass", "Lyrics", "Music & sound", "System"};
 const char* kMusicModes[] = {"off", "subtle", "musical", "full show"};
 
-// which music-reaction preset the per-effect amounts match (by the two most telling values): 0 off, 1..3 presets, -1 custom
+// which music-reaction preset ALL per-effect amounts match: 0 off, 1..3 presets, -1 custom
 int MusicMode(const Settings& s) {
     if (s.musicWeather <= 0.001f) return 0;
-    static const float rainAt[3] = {0.3f, 0.6f, 1.0f}, snowAt[3] = {0.35f, 0.65f, 1.0f};
-    for (int i = 0; i < 3; i++) if (std::fabs(s.mwRain - rainAt[i]) < 0.01f && std::fabs(s.mwSnow - snowAt[i]) < 0.01f) return i + 1;
+    for (int i = 0; i < 3; i++) {
+        Settings p; p.MusicPreset(i);
+        if (std::fabs(s.mwRain - p.mwRain) < 0.01f && std::fabs(s.mwWind - p.mwWind) < 0.01f &&
+            std::fabs(s.mwLightning - p.mwLightning) < 0.01f && std::fabs(s.mwSnow - p.mwSnow) < 0.01f &&
+            std::fabs(s.mwDrops - p.mwDrops) < 0.01f && std::fabs(s.mwFog - p.mwFog) < 0.01f &&
+            std::fabs(s.mwSill - p.mwSill) < 0.01f && std::fabs(s.mwLight - p.mwLight) < 0.01f &&
+            std::fabs(s.mwLook - p.mwLook) < 0.01f)
+            return i + 1;
+    }
     return -1;
 }
 
 void Sidebar(Settings& s, bool& changed) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float w = ImGui::GetContentRegionAvail().x, h = S(36);
-    const ImU32 green = IM_COL32(112, 196, 138, 255);
+    const ImVec2 rail0 = ImGui::GetWindowPos();
+    const ImVec2 railSz = ImGui::GetWindowSize();
+    const ImVec2 rail1(rail0.x + railSz.x, rail0.y + railSz.y);
+    PixelBox(dl, rail0, rail1, IM_COL32(13, 17, 32, 255), kLine, Alpha(kIconEdge, 0.3f), 2.0f);
+
+    const float pad = S(8);
+    const float w = railSz.x - pad * 2, h = S(36);
+    ImGui::SetCursorScreenPos(ImVec2(rail0.x + pad, rail0.y + pad));
     for (int i = 0; i < kPages; i++) {
         const ImVec2 a = ImGui::GetCursorScreenPos(), b(a.x + w, a.y + h);
         ImGui::PushID(i);
         if (ImGui::InvisibleButton("##page", ImVec2(w, h))) { s.uiPage = i; g_query[0] = 0; changed = true; }
         const bool hov = ImGui::IsItemHovered(), foc = ImGui::IsItemFocused(), sel = !g_searching && s.uiPage == i;
         ImGui::PopID();
-        if (sel) dl->AddRectFilled(a, b, kPanel, S(8));
-        else if (hov) dl->AddRectFilled(a, b, IM_COL32(19, 21, 26, 255), S(8));
-        if (sel) dl->AddRectFilled(ImVec2(a.x + S(1), a.y + S(9)), ImVec2(a.x + S(4), b.y - S(9)), kAccent, S(2));
-        if (foc && GImGui->NavCursorVisible) dl->AddRect(a, b, Alpha(kAccent, 0.75f), S(8), 0, S(1.4f));
-        TextAt(dl, g_fText, ImVec2(a.x + S(16), a.y + (h - g_fText->FontSize) * 0.5f - S(1)), sel ? kText : hov ? IM_COL32(190, 194, 204, 255) : kDim, kPageNames[i]);
+        if (sel) {
+            PixelBox(dl, a, b, IM_COL32(23, 31, 60, 255), kIconEdge, Alpha(kIce, 0.4f), 2.0f);
+            dl->AddRectFilled(ImVec2(a.x + S(2), a.y + S(6)), ImVec2(a.x + S(5), b.y - S(6)), kAccent);
+            dl->AddRectFilled(ImVec2(a.x + S(2), a.y + S(6)), ImVec2(a.x + S(5), a.y + S(12)), kGold);
+        } else if (hov) {
+            PixelBox(dl, a, b, IM_COL32(19, 25, 46, 255), Alpha(kLine, 0.9f), 0, 2.0f);
+        }
+        if (foc && GImGui->NavCursorVisible) PixelBox(dl, a, b, 0, kIconEdge, 0, 2.0f);
+
+        // Hand-crafted 7x7 pixel glyph per section matching res/overcast.png
+        const bool warmTab = (i == 3 || i == 4);
+        ImU32 gMain = sel ? (warmTab ? kGold : kAccent) : (hov ? kText : kDim);
+        ImU32 gAcc = sel ? (warmTab ? kGlint : kIce) : (hov ? kIce : 0);
+        PixelGlyph(dl, ImVec2(a.x + S(12), a.y + (h - S(14)) * 0.5f), S(2), i, gMain, gAcc);
+
+        TextAt(dl, g_fText, ImVec2(a.x + S(33), a.y + (h - g_fText->FontSize) * 0.5f - S(1)), sel ? kText : hov ? IM_COL32(210, 220, 245, 255) : kDim, kPageNames[i]);
         // one-glance state on the pages that can be switched off
         const char* st = nullptr;
         bool on = false;
@@ -947,25 +1191,85 @@ void Sidebar(Settings& s, bool& changed) {
         if (i == 4) { int m = MusicMode(s); st = m < 0 ? "custom" : kMusicModes[m]; on = m != 0; }
         if (st) {
             ImVec2 ts = Measure(g_fMono, st);
-            TextAt(dl, g_fMono, ImVec2(b.x - ts.x - S(10), a.y + (h - ts.y) * 0.5f), on ? green : kFaint, st);
+            TextAt(dl, g_fMono, ImVec2(b.x - ts.x - S(8), a.y + (h - ts.y) * 0.5f), on ? kGold : kFaint, st);
         }
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetCursorScreenPos(ImVec2(rail0.x + pad, b.y + S(4)));
+    }
+
+    // Bottom of sidebar: interactive live weather mini-card + quick Wipe Glass / Sound buttons!
+    const float cardH = S(118);
+    const float cy0 = rail1.y - cardH - pad;
+    if (cy0 > ImGui::GetCursorScreenPos().y + S(12)) {
+        ImVec2 c0(rail0.x + pad, cy0), c1(rail1.x - pad, rail1.y - pad);
+        PixelBox(dl, c0, c1, kPanel, kLine, Alpha(kIconEdge, 0.35f), 2.0f);
+        static float miniT = 0;
+        miniT += ImGui::GetIO().DeltaTime;
+        ImVec2 m0(c0.x + S(6), c0.y + S(6)), m1(c1.x - S(6), c0.y + S(50));
+        PaintWeather(dl, m0, m1, s, 42u, miniT, 0.6f);
+        PixelBox(dl, m0, m1, 0, Alpha(kIconEdge, 0.7f), Alpha(kIce, 0.3f), 1.0f);
+        const char* curName = (s.userPreset.empty() && s.preset >= 0 && s.preset < kPresetCount)
+                                  ? kPresetNames[s.preset]
+                                  : (!s.userPreset.empty() ? s.userPreset.c_str() : "Custom");
+        TextAt(dl, g_fMono, ImVec2(c0.x + S(8), m1.y + S(6)), kText, curName);
+        char info[40];
+        snprintf(info, sizeof info, "viewability %d%%", (int)std::lround(s.clarity * 100));
+        TextAt(dl, g_fMono, ImVec2(c0.x + S(8), m1.y + S(21)), kDim, info);
+        // Two quick 1-click utility buttons: Wipe glass & Mute/Sound
+        float qbY = c1.y - S(26), qbW = (c1.x - c0.x - S(16)) * 0.5f, qbH = S(20);
+        ImVec2 wa0(c0.x + S(6), qbY), wa1(wa0.x + qbW, qbY + qbH);
+        ImGui::SetCursorScreenPos(wa0);
+        if (ImGui::InvisibleButton("##qwipe", ImVec2(qbW, qbH))) g_sky.clearSerial++;
+        bool wh = ImGui::IsItemHovered();
+        Tip("Instantly wipe all drops and fog off the glass.");
+        PixelBox(dl, wa0, wa1, wh ? kPanelHi : IM_COL32(14, 18, 34, 255), wh ? kIconEdge : kLine, 0, 1.0f);
+        ImVec2 wt = Measure(g_fMono, "wipe");
+        TextAt(dl, g_fMono, ImVec2(wa0.x + (qbW - wt.x) * 0.5f, wa0.y + (qbH - wt.y) * 0.5f), wh ? kIce : kDim, "wipe");
+        if (wh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+
+        ImVec2 sa0(wa1.x + S(4), qbY), sa1(sa0.x + qbW, qbY + qbH);
+        ImGui::SetCursorScreenPos(sa0);
+        if (ImGui::InvisibleButton("##qsound", ImVec2(qbW, qbH))) { s.sound = !s.sound; changed = true; }
+        bool sh = ImGui::IsItemHovered();
+        Tip("Toggle weather audio on or off.");
+        PixelBox(dl, sa0, sa1, sh ? kPanelHi : IM_COL32(14, 18, 34, 255), s.sound ? Alpha(kGold, 0.65f) : (sh ? kIconEdge : kLine), 0, 1.0f);
+        const char* sl = s.sound ? "sound" : "muted";
+        ImVec2 st2 = Measure(g_fMono, sl);
+        TextAt(dl, g_fMono, ImVec2(sa0.x + (qbW - st2.x) * 0.5f, sa0.y + (qbH - st2.y) * 0.5f), s.sound ? kGold : kFaint, sl);
+        if (sh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 }
 
-// The title of the page, and its two page-wide controls: Advanced and Reset page.
+static const char* kPageSubtitles[kPages] = {
+    "Pick a weather preset, adjust viewability, or jump to any control.",
+    "Rain, snow, hail, storms, sunlight, fog and optional live local weather.",
+    "Drops on the pane, condensation, reflections, glass optics and frost.",
+    "Animated song lyrics, vocal auto-sync and visual art directions.",
+    "Audio-reactive weather, song colour matching and ambient weather audio.",
+    "Window behaviour, performance, hotkeys, schedules, multi-monitor and per-app rules.",
+};
+
+// The title of the page, its plain-English subtitle, and Advanced / Reset page controls.
 void PageHeader(Settings& s, int page, bool& changed) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float w = ImGui::GetContentRegionAvail().x, h = S(40);
+    const float w = ImGui::GetContentRegionAvail().x, h = S(52);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    TextAt(dl, g_fTitle, ImVec2(p.x, p.y + S(4)), kText, g_searching ? "Search" : kPageNames[page]);
+    if (!g_searching) {
+        const bool warmTab = (page == 3 || page == 4);
+        PixelGlyph(dl, ImVec2(p.x, p.y + S(8)), S(2), page, warmTab ? kGold : kAccent, warmTab ? kGlint : kIce);
+        TextAt(dl, g_fTitle, ImVec2(p.x + S(22), p.y + S(2)), kText, kPageNames[page]);
+        TextAt(dl, g_fMono, ImVec2(p.x, p.y + S(29)), kFaint, kPageSubtitles[std::clamp(page, 0, kPages - 1)]);
+    } else {
+        TextAt(dl, g_fTitle, ImVec2(p.x, p.y + S(2)), kText, "Search");
+        TextAt(dl, g_fMono, ImVec2(p.x, p.y + S(29)), kFaint, "Matching settings across every page. Press Esc to clear.");
+    }
     if (g_searching) {
         const char* t = "Searching every page. Esc clears.";
         ImVec2 ts = Measure(g_fMono, t);
         TextAt(dl, g_fMono, ImVec2(p.x + w - ts.x, p.y + S(10)), kDim, t);
     } else if (page > 0) {
         const bool adv = (s.uiAdv >> page) & 1;
-        const float tw = Measure(g_fText, "Advanced").x, sw = S(32), sh = S(17), tot = tw + S(10) + sw;
+        const float tw = Measure(g_fText, "Advanced").x, sw = S(36), sh = S(18), tot = tw + S(10) + sw;
         const float x = p.x + w - tot;
         ImGui::SetCursorScreenPos(ImVec2(x - S(6), p.y + S(1)));
         ImGui::PushID("adv");
@@ -978,28 +1282,31 @@ void PageHeader(Settings& s, int page, bool& changed) {
         st->SetFloat(id, a);
         const float cy = p.y + S(16);
         TextAt(dl, g_fText, ImVec2(x, cy - g_fText->FontSize * 0.5f - S(1)), adv || hov ? kText : kDim, "Advanced");
-        ImVec4 off = V4(IM_COL32(40, 43, 52, 255)), on = V4(kAccent);
+        ImVec4 off = V4(IM_COL32(22, 28, 50, 255)), on = V4(kAccent);
         ImU32 track = ImGui::ColorConvertFloat4ToU32(ImVec4(Lerp(off.x, on.x, a), Lerp(off.y, on.y, a), Lerp(off.z, on.z, a), 1));
         const float sx = x + tw + S(10);
-        dl->AddRectFilled(ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f), track, sh * 0.5f);
-        dl->AddCircleFilled(ImVec2(sx + sh * 0.5f + (sw - sh) * a, cy), sh * 0.5f - S(2.5f), IM_COL32(244, 240, 238, 255), 20);
+        PixelBox(dl, ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f), track, adv ? kIconEdge : kLine, adv ? Alpha(kGlint, 0.35f) : 0, 2.0f);
+        const float kxa = sx + sh * 0.5f + (sw - sh) * a, kra = std::round(sh * 0.5f - S(3.0f));
+        ImVec2 ka(std::round(kxa - kra), std::round(cy - kra)), kb(std::round(kxa + kra), std::round(cy + kra));
+        PixelBox(dl, ka, kb, adv ? kGold : IM_COL32(204, 214, 238, 255), adv ? kIconEdge : kFaint, 0, 1.0f);
+        dl->AddRectFilled(ImVec2(ka.x + S(2), ka.y + S(2)), ImVec2(ka.x + S(3.5f), ka.y + S(3.5f)), kGlint);
         FocusRing(ImVec2(x - S(6), p.y + S(1)), ImVec2(x + tot, p.y + S(31)));
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::PopID();
 
-        // Reset page: asks twice (the second click within three seconds does it)
-        static double armed = -10;
-        const bool isArmed = ImGui::GetTime() - armed < 3.0;
+        // Reset page: asks twice per page (switching pages cannot accidentally arm/trigger another page!)
+        static double armed[kPages] = {-10, -10, -10, -10, -10, -10};
+        const bool isArmed = ImGui::GetTime() - armed[page] < 3.0;
         const char* rl = isArmed ? "Click again to reset this page" : "Reset page";
         const float rw = Measure(g_fText, rl).x;
         ImGui::SetCursorScreenPos(ImVec2(x - S(24) - rw - S(6), p.y + S(1)));
         ImGui::PushID("reset");
         if (ImGui::InvisibleButton("##rp", ImVec2(rw + S(12), S(30)))) {
-            if (isArmed) { g_resetAll = true; armed = -10; changed = true; } else armed = ImGui::GetTime();
+            if (isArmed) { g_resetAll = true; armed[page] = -10; changed = true; } else armed[page] = ImGui::GetTime();
         }
         const bool rh = ImGui::IsItemHovered();
         Tip("Puts every setting on this page, including the Advanced ones, back to its default. Other pages stay as they are.");
-        TextAt(dl, g_fText, ImVec2(x - S(24) - rw, cy - g_fText->FontSize * 0.5f - S(1)), isArmed ? kAccent : rh ? kText : kDim, rl);
+        TextAt(dl, g_fText, ImVec2(x - S(24) - rw, cy - g_fText->FontSize * 0.5f - S(1)), isArmed ? kGold : rh ? kText : kDim, rl);
         FocusRing(ImVec2(x - S(24) - rw - S(6), p.y + S(1)), ImVec2(x - S(24) + S(6), p.y + S(31)));
         if (rh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::PopID();
@@ -1021,6 +1328,12 @@ const char* kPresetInfo[] = {
     "soft snow drifting in a light wind",
     "dense snow, strong wind, deep piles",
     "no weather at all, just the lyrics over a clear desktop",
+    "ice pellets bouncing off window tops and the taskbar, over hard rain",
+    "the sun breaks through: light shafts, a rainbow, glints on the drops that are left",
+    "low fog along the ground and a low warm sun, burning off slowly",
+    "deep midnight rain, dark glossy reflections and rolling storm clouds",
+    "light drifting drizzle over a dark wet pane mirroring neon desktop colours",
+    "quiet winter night snowfall with deep dusk light and soft condensation",
 };
 
 // One line under the preset tiles: what the chosen preset is, or what you are pointing at, and whether the weather
@@ -1029,14 +1342,14 @@ void PresetCaption(Settings& s, bool& changed) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float w = ImGui::GetContentRegionAvail().x, h = S(24);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    const bool builtin = s.userPreset.empty() && s.preset >= 0, user = !s.userPreset.empty(), custom = !builtin && !user;
+    const bool builtin = s.userPreset.empty() && s.preset >= 0 && s.preset < kPresetCount, user = !s.userPreset.empty(), custom = !builtin && !user;
     std::string name, desc;
-    if (g_hoverTile >= 0) { name = kPresetNames[g_hoverTile]; desc = kPresetInfo[g_hoverTile]; }
+    if (g_hoverTile >= 0 && g_hoverTile < kPresetCount) { name = kPresetNames[g_hoverTile]; desc = kPresetInfo[g_hoverTile]; }
     else if (builtin) { name = kPresetNames[s.preset]; desc = kPresetInfo[s.preset]; }
     else if (user) { name = s.userPreset; desc = "your saved preset"; }
     else {
         name = "Custom weather";
-        desc = g_basedKind == 0 ? Fmt("changed from %s", kPresetNames[g_basedIdx]) : g_basedKind == 1 ? Fmt("changed from %s", g_basedUser.c_str()) : "set by hand";
+        desc = (g_basedKind == 0 && g_basedIdx >= 0 && g_basedIdx < kPresetCount) ? Fmt("changed from %s", kPresetNames[g_basedIdx]) : g_basedKind == 1 ? Fmt("changed from %s", g_basedUser.c_str()) : "set by hand";
     }
     float x = p.x;
     if (g_hoverTile < 0 && custom && g_basedKind >= 0) {      // hollow dot: edited
@@ -1064,38 +1377,59 @@ void PresetCaption(Settings& s, bool& changed) {
     ImGui::Dummy(ImVec2(w, 0));
 }
 
-// pill "dot + text" for the Overview state line; returns its width
-float Chip(ImDrawList* dl, ImVec2 p, const char* text, bool on) {
+// Interactive pixel-beveled state chip for the Overview header (returns width; sets clicked if pressed)
+float Chip(ImDrawList* dl, ImVec2 p, const char* id, const char* text, bool on, bool warm, bool* clicked = nullptr, const char* tip = nullptr) {
     ImVec2 ts = Measure(g_fMono, text);
-    const float wd = ts.x + S(30), hh = S(24);
-    dl->AddRectFilled(p, ImVec2(p.x + wd, p.y + hh), kPanel, hh * 0.5f);
-    dl->AddRect(p, ImVec2(p.x + wd, p.y + hh), kLine, hh * 0.5f);
-    dl->AddCircleFilled(ImVec2(p.x + S(12), p.y + hh * 0.5f), S(3.2f), on ? IM_COL32(112, 196, 138, 255) : kFaint, 12);
-    TextAt(dl, g_fMono, ImVec2(p.x + S(22), p.y + (hh - ts.y) * 0.5f), on ? kText : kDim, text);
+    const float wd = ts.x + S(28), hh = S(24);
+    bool hov = false;
+    if (clicked) {
+        ImGui::SetCursorScreenPos(p);
+        if (ImGui::InvisibleButton(id, ImVec2(wd, hh))) *clicked = true;
+        hov = ImGui::IsItemHovered();
+        if (hov) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); if (tip) Tip(tip); }
+    }
+    PixelBox(dl, p, ImVec2(p.x + wd, p.y + hh), hov ? kPanelHi : kPanel,
+             hov ? kIconEdge : (on ? Alpha(warm ? kGold : kIconEdge, 0.65f) : kLine),
+             on || hov ? Alpha(warm ? kGold : kIce, 0.25f) : 0, 2.0f);
+    ImU32 dotCol = !on ? kFaint : (warm ? kGold : kIce);
+    dl->AddRectFilled(ImVec2(std::round(p.x + S(9)), std::round(p.y + hh * 0.5f - S(2.5f))),
+                      ImVec2(std::round(p.x + S(14)), std::round(p.y + hh * 0.5f + S(2.5f))), dotCol);
+    TextAt(dl, g_fMono, ImVec2(p.x + S(20), p.y + (hh - ts.y) * 0.5f), on || hov ? kText : kDim, text);
     return wd;
 }
 
-// The Overview's title row: what is on, at a glance.
-void OverviewHeader(Settings& s) {
+// The Overview's title row: live interactive status pills (click to toggle lyrics, mute sound, or jump to music).
+void OverviewHeader(Settings& s, bool& changed) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float w = ImGui::GetContentRegionAvail().x, h = S(40);
+    const float w = ImGui::GetContentRegionAvail().x, h = S(42);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    TextAt(dl, g_fTitle, ImVec2(p.x, p.y + S(4)), kText, "Overview");
-    struct C { std::string t; bool on; } chips[4];
-    const bool builtin = s.userPreset.empty() && s.preset >= 0;
-    chips[0] = {builtin ? kPresetNames[s.preset] : !s.userPreset.empty() ? s.userPreset : "custom weather", true};
-    chips[1] = {s.ly.enabled ? "lyrics on" : "lyrics off", s.ly.enabled};
+    PixelGlyph(dl, ImVec2(p.x, p.y + S(10)), S(2), 0, kAccent, kIce);
+    TextAt(dl, g_fTitle, ImVec2(p.x + S(22), p.y + S(4)), kText, "Overview");
+    struct C { const char* id; std::string t; bool on; bool warm; const char* tip; };
+    const bool builtin = s.userPreset.empty() && s.preset >= 0 && s.preset < kPresetCount;
     const int m = MusicMode(s);
-    chips[2] = {m == 0 ? "music: off" : m < 0 ? "music: custom" : std::string("music: ") + kMusicModes[m], m != 0};
-    chips[3] = {s.sound ? Fmt("sound %d%%", P(s.volume)) : "sound off", s.sound};
+    C chips[4] = {
+        {"##ch0", builtin ? kPresetNames[s.preset] : !s.userPreset.empty() ? s.userPreset : "custom", true, false, "Current weather preset. Click to open Weather settings."},
+        {"##ch1", s.ly.enabled ? "lyrics on" : "lyrics off", s.ly.enabled, true, "Click to toggle kinetic lyrics on or off."},
+        {"##ch2", m == 0 ? "music: off" : m < 0 ? "music: custom" : std::string("music: ") + kMusicModes[m], m != 0, true, "Click to open Music & sound settings."},
+        {"##ch3", s.sound ? Fmt("sound %d%%", P(s.volume)) : "sound off", s.sound, false, "Click to toggle weather sound on or off."},
+    };
     float tot = 0;
-    for (auto& c : chips) tot += Measure(g_fMono, c.t.c_str()).x + S(30) + S(6);
+    for (auto& c : chips) tot += Measure(g_fMono, c.t.c_str()).x + S(28) + S(6);
     float x = p.x + w - tot + S(6);
-    const float titleEnd = p.x + Measure(g_fTitle, "Overview").x + S(20);
-    if (x < titleEnd) x = titleEnd;                                   // narrow: the first chips are simply cut off by the edge
-    for (auto& c : chips) {
-        if (x + Measure(g_fMono, c.t.c_str()).x + S(30) > p.x + w + 1) break;
-        x += Chip(dl, ImVec2(x, p.y + S(5)), c.t.c_str(), c.on) + S(6);
+    const float titleEnd = p.x + Measure(g_fTitle, "Overview").x + S(32);
+    if (x < titleEnd) x = titleEnd;
+    for (int i = 0; i < 4; i++) {
+        auto& c = chips[i];
+        if (x + Measure(g_fMono, c.t.c_str()).x + S(28) > p.x + w + 1) break;
+        bool clicked = false;
+        x += Chip(dl, ImVec2(x, p.y + S(5)), c.id, c.t.c_str(), c.on, c.warm, &clicked, c.tip) + S(6);
+        if (clicked) {
+            if (i == 0) { s.uiPage = 1; changed = true; }
+            else if (i == 1) { s.ly.enabled = !s.ly.enabled; changed = true; }
+            else if (i == 2) { s.uiPage = 4; changed = true; }
+            else if (i == 3) { s.sound = !s.sound; changed = true; }
+        }
     }
     ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + h));
     ImGui::Dummy(ImVec2(w, 0));
@@ -1146,22 +1480,84 @@ void PageOverview(Settings& s, bool& changed, bool& weather) {
 }
 
 void PageWeather(Settings& s, bool& ch, bool& wt) {
+    const bool dimOk = !g_searching && !g_resetAll;
     Section("RAIN");
     wt |= Slider("amount", &s.rain, 0, 1, U_PCT, "How much rain falls through the air.");
+    ImGui::BeginDisabled(dimOk && s.rain <= 0.01f);
     wt |= Slider("speed", &s.rainSpeed, 0, 1, U_PCT, "How fast the raindrops fall.");
     Section("RAIN", true);
     wt |= Slider("streak length", &s.rainLength, 0, 1, U_PCT, "How long each falling streak looks.");
     wt |= Slider("splashes", &s.splashes, 0, 1, U_PCT, "Drops bursting where rain hits window tops, the taskbar and the lyrics.");
+    ImGui::EndDisabled();
     Section("STORM");
     wt |= Slider("lightning", &s.storm, 0, 1, U_PCT, "How often lightning strikes. 0 = never.");
+    wt |= Slider("storm clouds", &s.stormClouds, 0, 1, U_PCT, "Dark rolling storm cloud bank along the top edge of the screen, lit from within by lightning.");
+    ch |= Toggle("rolling storm fronts", &s.stormFronts, "Weather slowly cycles through calm lulls, building wind and clouds, heavy squalls, and sunlit clearing breaks.");
     Section("STORM", true);
+    ImGui::BeginDisabled(dimOk && s.storm <= 0.01f);
     wt |= Slider("flash brightness", &s.lightning, 0, 1, U_PCT, "How bright a lightning flash is. On HDR screens it goes above normal white.");
+    ch |= Slider("window shadows", &s.windowShadows, 0, 1, U_PCT, "In a flash, every window casts a soft shadow across what is behind it, away from the bolt. 0 = off.");
+    ch |= Slider("thunder shakes the glass", &s.thunderShake, 0, 1, U_PCT, "A close strike rattles the pane: resting drops start to run and the sill ripples. Distant strikes do nothing. 0 = off.");
+    ImGui::EndDisabled();
+    ch |= Slider("window depth", &s.windowDepth, 0, 1, U_PCT, "Windows act as layers: haze is thicker and lightning weaker on the ones behind, and with the desktop out of focus the front window stays sharper. 0 = flat.");
+    Section("HAIL");
+    wt |= Slider("amount##hail", &s.hail, 0, 1, U_PCT, "Ice pellets that fall fast, bounce off window tops, the taskbar and the snow, roll a little and melt. Now and then a big one hits the glass and leaves a flash and a crack. 0 = none.");
+    Section("HAIL", true);
+    ImGui::BeginDisabled(dimOk && s.hail <= 0.01f);
+    wt |= Slider("stone size", &s.hailSize, 0, 1, U_PCT, "How big the hailstones are.");
+    ImGui::EndDisabled();
     Section("SNOW");
     wt |= Slider("amount##snow", &s.snow, 0, 1, U_PCT, "How much snow falls.");
+    ImGui::BeginDisabled(dimOk && s.snow <= 0.01f);
     wt |= Slider("flake size", &s.snowSize, 0, 1, U_PCT, "How big the snowflakes are.");
+    ch |= Toggle("build snowmen", &s.snowmen, "Press on snow lying on the desktop and drag it along the drift: it rolls into a snowball that grows as it eats the snow. Drop a smaller ball on a bigger one to build a snowman.");
+    ch |= Toggle("snow caps on desktop icons", &s.iconSnow, "Snow builds small caps on visible desktop icons as well as windows and the taskbar.");
+    Note("Snowmen: drag snow along a drift to roll a ball, lift it onto a bigger one to stack. Click a snowman to change its clothes, flick a snowball hard to splat it onto the glass, right-click turns a snowman back into snow.");
     Section("SNOW", true);
     wt |= Slider("piles", &s.snowPile, 0, 1, U_PCT, "How high snow builds up on window tops and the taskbar.");
     wt |= Slider("depth of field", &s.bokeh, 0, 1, U_PCT, "Flakes close to you turn into soft out-of-focus discs.");
+    ImGui::EndDisabled();
+    Section("SUN AND FOG");
+    wt |= Slider("sun breaking through", &s.sun, 0, 1, U_PCT, "Light shafts from a sun just off the screen, a soft rainbow opposite it when the pane is wet, warm glints on the drops and window edges and a faint lens flare. 0 = none.");
+    ch |= Toggle("sun comes out after rain", &s.sunAuto, "When a steady rain stops, the sun breaks through by itself and stays a few minutes. Off keeps it to the slider above.");
+    wt |= Slider("ground fog", &s.groundFog, 0, 1, U_PCT, "Low, dense fog banks along the bottom of the screen, lit warm by the sun. 0 = none.");
+    Section("SUN AND FOG", true);
+    ImGui::BeginDisabled(dimOk && s.sun <= 0.01f && !s.sunAuto && !s.dayNight);
+    wt |= Slider("sun height", &s.sunHeight, 0, 1, U_PCT, "Low is warm and orange, high is pale. Follows the real sun while the time of day is on.");
+    ch |= Slider("sun side", &s.sunSide, -1, 1, U_WIND, "Which side of the screen the sun is on.");
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(dimOk && s.groundFog <= 0.01f);
+    wt |= Slider("fog burns off", &s.fogClearing, 0, 1, U_PCT, "How fast the ground fog clears by itself (at 100% in about four minutes). It starts again when you bring the fog back. 0 = it stays.");
+    ImGui::EndDisabled();
+    Section("TIME OF DAY");
+    ch |= Toggle("tint by time of day", &s.dayNight, "Sunrise and sunset glow warm, night is blue and darker, from the clock and your latitude. Nothing is sent anywhere.");
+    static const char* kSeasons[] = {"off", "spring", "summer", "autumn", "winter", "auto (from date)"};
+    ch |= Choice("season tint", &s.season, kSeasons, 6, nullptr, "Adds a subtle seasonal light colour: fresh spring, golden summer, amber autumn, or crisp winter blue.");
+    Section("TIME OF DAY", true);
+    ch |= Slider("latitude", &s.latitude, -90, 90, U_DEG, "Where you are, north or south of the equator, for how high the sun gets and how long the days are.");
+    Section("LIVE LOCAL WEATHER");
+    ch |= Toggle("follow real weather (Open-Meteo)", &s.liveWeather, "Strictly opt-in: fetches current weather for the city name you type below every 15 minutes via Open-Meteo. Never uses IP geolocation or GPS.");
+    if (s.liveWeather || g_resetAll) {
+        if (!g_searching && !g_resetAll) {
+            static char cityBuf[65] = "";
+            static bool cityInit = false;
+            if (!cityInit) { snprintf(cityBuf, sizeof cityBuf, "%s", s.liveCity.c_str()); cityInit = true; }
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const float w = ImGui::GetContentRegionAvail().x, h = S(kRowH), cw = w - S(kRst);
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float x0 = p.x + w * g_labelFrac;
+            RowLabel(dl, p, h, "city name", x0 - p.x - S(10), kDim);
+            ImGui::SetCursorScreenPos(ImVec2(x0, p.y));
+            ImGui::SetNextItemWidth(std::max(S(80), p.x + cw - x0 - S(78)));
+            if (ImGui::InputTextWithHint("##livecity", "e.g. Leipzig", cityBuf, sizeof cityBuf, ImGuiInputTextFlags_EnterReturnsTrue)) {
+                s.liveCity = cityBuf; ch = true; liveweather::RefreshNow();
+            }
+            if (ImGui::IsItemDeactivatedAfterEdit() && s.liveCity != cityBuf) { s.liveCity = cityBuf; ch = true; }
+            ImGui::SameLine(0, S(6));
+            if (ImGui::Button("Update##lw", ImVec2(S(72), h - S(2)))) { s.liveCity = cityBuf; ch = true; liveweather::RefreshNow(); }
+            Note(liveweather::Status().c_str());
+        }
+    }
     Section("AIR AND LIGHT");
     wt |= Slider("wind", &s.wind, -1, 1, U_WIND, "Pushes rain and snow sideways. Left of the middle blows to the left.");
     wt |= Slider("overcast", &s.darkness, 0, 0.8f, U_PCT, "Dims the desktop like a grey day.");
@@ -1172,18 +1568,26 @@ void PageWeather(Settings& s, bool& ch, bool& wt) {
 }
 
 void PageGlass(Settings& s, bool& ch, bool& wt) {
+    const bool dimOk = !g_searching && !g_resetAll;
+    const bool noDrops = dimOk && s.glass <= 0.01f;
     Section("WATER");
     wt |= Slider("water on glass", &s.glass, 0, 1, U_PCT, "How much of the pane is covered in drops.");
+    ImGui::BeginDisabled(noDrops);
     wt |= Slider("drop size", &s.dropSize, 0, 1, U_PCT, "How big the drops are.");
+    ImGui::EndDisabled();
     wt |= Slider("condensation", &s.fog, 0, 1, U_PCT, "Fog on the inside of the pane. Your cursor wipes it, and it slowly comes back.");
     wt |= Slider("background blur", &s.focus, 0, 1, U_PCT, "Puts the desktop out of focus behind the glass.");
     Section("WATER", true);
     static const char* q[] = {"standard", "high"};
     ch |= Choice("drop quality", &s.dropQuality, q, 2, nullptr, "High uses a finer water simulation and smoother drop edges. Standard is lighter on the graphics card.");
     Section("LIGHT IN THE DROPS");
+    ImGui::BeginDisabled(noDrops);
     wt |= Slider("refraction", &s.refraction, 0, 1.5f, U_PCT, "How strongly drops bend what is behind them.");
+    ImGui::EndDisabled();
+    wt |= Slider("reflection strength", &s.reflectStrength, 0, 3, U_PCT, "How strongly the wet sill, puddles and drops mirror the desktop, the lyrics, the room and lightning. 100% is the old look, the top is extreme.");
     wt |= Slider("wet sill reflections", &s.reflect, 0, 1, U_PCT, "The wet ledge along the bottom of the screen that mirrors the desktop.");
     Section("LIGHT IN THE DROPS", true);
+    ImGui::BeginDisabled(noDrops);
     wt |= Slider("roundness", &s.roundness, 0, 1, U_PCT, "From a flat film of water to a round bead.");
     wt |= Slider("depth shading", &s.shading, 0, 1, U_PCT, "Shadows and focused light that give drops their depth.");
     wt |= Slider("glints", &s.specular, 0, 1, U_PCT, "Bright highlights on the drops.");
@@ -1191,20 +1595,24 @@ void PageGlass(Settings& s, bool& ch, bool& wt) {
     wt |= Slider("colour fringes", &s.dispersion, 0, 1, U_PCT, "Rainbow edges inside big drops.");
     wt |= Slider("softness in drops", &s.dropBlur, 0, 1, U_PCT, "Softens the picture inside each drop.");
     Section("HOW DROPS MOVE", true);
+    ch |= Toggle("cursor attracts drops", &s.cursorAttract, "Nearby water drops on the glass gently pull toward your pointer and merge into bigger beads.");
     wt |= Slider("stickiness", &s.stickiness, 0.4f, 2.5f, U_X, "How long drops cling to the glass before they run.");
     wt |= Slider("run speed", &s.slideSpeed, 0.2f, 3.0f, U_X, "How fast drops run down once they let go.");
     wt |= Slider("trail beads", &s.beads, 0, 2, U_X, "Small beads a running drop leaves behind.");
+    ImGui::EndDisabled();
     Section("MIST AND SPOTS");
     wt |= Slider("spray mist", &s.mist, 0, 1, U_PCT, "Fine spray on the outside of the pane; running drops clear paths through it.");
     Section("MIST AND SPOTS", true);
     wt |= Slider("fog returns", &s.fogRegrow, 0, 1, U_PCT, "How fast wiped condensation grows back.");
-    wt |= Slider("fog glow", &s.fogGlow, 0, 1, U_PCT, "How much the condensation lights up with the weather's light.");
+    wt |= Slider("fog glow", &s.fogGlow, 0, 1, U_PCT, "How much condensation and edge frost glow with the weather and lyrics.");
     wt |= Slider("water spots", &s.dirt, 0, 1, U_PCT, "Dried water spots and smudges on the pane.");
 }
 
 void PageLyrics(Settings& s, bool& ch, bool& wt) {
+    const bool dimOk = !g_searching && !g_resetAll;
     Section("LYRICS");
     ch |= Toggle("show lyrics", &s.ly.enabled, "Shows the words of the song that is playing, animated over your desktop.");
+    ImGui::BeginDisabled(dimOk && !s.ly.enabled);
     {
         static std::vector<std::string> lookNames;
         static std::vector<const char*> looks;
@@ -1221,15 +1629,46 @@ void PageLyrics(Settings& s, bool& ch, bool& wt) {
     static char names[8][16];
     static const char* ptr[8];
     for (int i = 0; i < count; i++) { snprintf(names[i], sizeof names[i], "screen %d", i + 1); ptr[i] = names[i]; }
-    if (count > 1) ch |= Choice("screen", &s.ly.monitor, ptr, count, nullptr, "Which screen shows the lyrics.");
+    if (count > 1 || g_resetAll) ch |= Choice("screen", &s.ly.monitor, ptr, count, nullptr, "Which screen shows the lyrics.");
     static const char* areas[] = {"full screen", "centre band", "lower third"};
     ch |= Choice("area", &s.ly.area, areas, 3, nullptr, "Where on the screen the lyrics may appear.");
-    if (!g_snap) { std::string st = Narrow(kinetic::Status()); if (!st.empty()) Note(st.c_str()); }
+    if (!g_snap && !g_searching && !g_resetAll) {
+        std::string st = Narrow(kinetic::Status());
+        if (!st.empty()) Note(st.c_str());
+        // Quick demo preview toggle so users can test styles/layouts/weather-on-lyrics right from Settings
+        ImGui::Dummy(ImVec2(0, S(4)));
+        bool demoOn = kinetic::demo::Active();
+        if (ImGui::Button(demoOn ? "Stop demo preview" : "Preview demo song")) {
+            if (demoOn) kinetic::demo::Set(-1, 0);
+            else { s.ly.enabled = true; kinetic::demo::Set(1, 0); ch = true; }
+        }
+        Tip("Plays a built-in demo song so you can preview kinetic lyrics and styles immediately without external audio.");
+        if (demoOn) {
+            ImGui::SameLine();
+            if (ImGui::Button("Next demo song")) {
+                static int ds = 0;
+                ds = (ds + 1) % std::max(1, kinetic::demo::SongCount());
+                kinetic::demo::SetSong(ds);
+                kinetic::demo::Set(1, 0);
+            }
+        }
+    }
     Section("TIMING");
     ch |= Toggle("auto-sync", &s.ly.autoSync, "Listens to the song and shifts the lyrics until the words land on the singing.");
     ch |= Slider("sync offset", &s.ly.offset, -2.0f, 2.0f, U_S, "Shifts the lyrics by hand. Plus = earlier, minus = later. Use it when the words come too late or too early.");
+    if (!g_searching && !g_resetAll) {
+        ImGui::Dummy(ImVec2(0, S(2)));
+        if (ImGui::Button("Re-sync current song")) sync::Resync();
+        Tip("Forgets the auto-sync offset learned for the current song and listens to the vocals again.");
+        if (s.ly.autoSync && !g_snap) {
+            ImGui::SameLine();
+            float cf = sync::Confidence();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(V4(kDim), cf > 0 ? Fmt("locked %+.2f s (%d%%)", sync::Offset(), (int)std::lround(cf * 100)) : "listening for vocals");
+        }
+    }
     Section("ON SCREEN");
-    ch |= Toggle("song card", &s.ly.showInfo, "Shows the song title and artist for a moment when a song starts.");
+    ch |= Toggle("song card", &s.ly.showInfo, "Shows the album cover, song title, artist and progress bar in the corner while music plays.");
     ch |= Toggle("clock while nothing plays", &s.ly.idleClock, "Shows a clock where the lyrics would be while no music is playing.");
 
     Section("LOOK", true);
@@ -1248,16 +1687,21 @@ void PageLyrics(Settings& s, bool& ch, bool& wt) {
     ch |= Slider("HDR punch", &s.ly.hdrBoost, 1.0f, 3.0f, U_X, "How far sung words glow above normal white on HDR screens.");
     ch |= Toggle("accent from album art", &s.ly.autoAccent, "Takes the highlight colour from the cover of the playing song.");
     if (!s.ly.autoAccent || g_resetAll) ch |= ColorRow("accent colour", s.ly.accent, "The highlight colour used when it is not taken from the album art.");
+    ch |= Slider("letter motion blur", &s.ly.letterBlur, 0, 1, U_PCT, "Fast letters smear along their own direction of travel, on top of the frame blending.");
+    ch |= Slider("3D letters", &s.ly.depth3d, 0, 1, U_PCT, "Gives the letters depth: lit sides and bevel, lit by lightning. Off is flat.");
     Section("MOTION", true);
     ch |= Slider("chaos", &s.ly.chaos, 0, 1, U_PCT, "How wild and unpredictable the movement gets.");
     ch |= Slider("beat reaction", &s.ly.react, 0, 1, U_PCT, "How much the words jump to the beat.");
     ch |= Slider("camera", &s.ly.camera, 0, 1, U_PCT, "How much the view swings, zooms and tilts.");
     ch |= Toggle("shared words travel", &s.ly.carry, "A word that appears in the next line slides over instead of disappearing and returning.");
     ch |= Toggle("verse and chorus moves", &s.ly.choreo, "Verses and choruses get their own staging.");
+    ch |= Toggle("translation line", &s.ly.translation, "Shows the translation or romanisation that comes with bilingual lyrics as a small line under the words. The sung language stays the main one.");
     Section("IN THE WEATHER", true);
     ch |= Toggle("behind the glass", &s.lyricsBehindGlass, "The weather sits in front of the words, so drops bend them.");
     ch |= Slider("weather on the words", &s.lyricWeather, 0, 1, U_PCT, "Rain splashing on the letters, snow caps, drips, frost the words melt through.");
     ch |= Slider("shade on bright desktops", &s.lyricScrim, 0, 1, U_PCT, "A soft, invisible shade behind the words so they stay readable over white pages.");
+    ch |= Slider("letters to dust", &s.ly.shatter, 0, 1, U_PCT, "On real drops and strong line exits a few letters dissolve into fine particles that follow the wind and gravity: snow, rain drops or faint sparks. Off at zero.");
+    ch |= Toggle("words light the weather", &s.ly.lightSpill, "The glow around bright words lights the rain, snowflakes and fog near them.");
     Section("SOUND EFFECTS (EXPERIMENTAL)", true);
     ch |= Toggle("sound effects", &s.ly.sfx, "Sound effects that move with the words.");
     if (s.ly.sfx || g_resetAll) {
@@ -1266,16 +1710,18 @@ void PageLyrics(Settings& s, bool& ch, bool& wt) {
         if (chars.empty()) { chars.push_back("follow the lyric style"); for (int i = 0; i < kinetic::StyleCount(); i++) chars.push_back(kinetic::StyleName(i)); }
         ch |= Choice("character", &s.ly.sfxLook, chars.data(), (int)chars.size(), nullptr, "Which sound character the effects use.");
     }
+    ImGui::EndDisabled();
 }
 
 void PageMusic(Settings& s, bool& ch, bool& wt) {
     Section("WEATHER FOLLOWS THE MUSIC");
-    if (!g_resetAll && Vis("music reaction", "off subtle musical full show")) { MusicModeRow(s, ch); g_shown--; }
+    if (!g_resetAll && Vis("music reaction", "off subtle musical full show")) { MusicModeRow(s, ch); }
     const int mode = MusicMode(s);
     if (mode != 0 || g_resetAll) {
         ch |= Slider("amount##musicmaster", &s.musicWeather, 0, 1, U_PCT, "Scales every reaction below at once.");
         ch |= Slider("song's colours", &s.mwLook, 0, 1, U_PCT, "Lightning, fog glow and reflections take on the colours of the song's look.");
     }
+    ch |= Toggle("song picks the weather", &s.songWeather, "Sad or calm songs bring soft rain, drops and loud parts bring a thunderstorm, winter words bring snow and bright songs clear the sky. It blends over your weather preset and never changes it.");
     Note("Works with any audio. Everything goes still when nothing plays; lightning needs the lightning slider on the Weather page above zero.");
     if (mode != 0 || g_resetAll) {
         Section("PER EFFECT", true);
@@ -1290,30 +1736,283 @@ void PageMusic(Settings& s, bool& ch, bool& wt) {
     }
     Section("WEATHER SOUND");
     ch |= Toggle("weather sound", &s.sound, "Rain, wind and thunder you can hear.");
+    ImGui::BeginDisabled(!g_searching && !g_resetAll && !s.sound);
     ch |= Slider("volume", &s.volume, 0, 1, U_PCT, "Loudness of the weather sound.");
     Section("MIX", true);
     ch |= Slider("rain", &s.rainVolume, 0, 1, U_PCT, "Loudness of the rain.");
     ch |= Slider("wind##vol", &s.windVolume, 0, 1, U_PCT, "Loudness of the wind.");
     ch |= Slider("thunder", &s.thunderVolume, 0, 1, U_PCT, "Loudness of the thunder.");
+    ImGui::EndDisabled();
     Note("Soft rain, rain on the window, a downpour, wind and blizzard fade into each other with the weather; thunder arrives later the further away the strike was.");
+}
+
+// ---- app features: hotkeys, schedule, focus timer
+int g_hkArmed = -1;            // hotkey row listening for a new combination
+
+int VkFromKey(ImGuiKey k) {
+    if (k >= ImGuiKey_A && k <= ImGuiKey_Z) return 'A' + (k - ImGuiKey_A);
+    if (k >= ImGuiKey_0 && k <= ImGuiKey_9) return '0' + (k - ImGuiKey_0);
+    if (k >= ImGuiKey_F1 && k <= ImGuiKey_F12) return VK_F1 + (k - ImGuiKey_F1);
+    switch (k) {
+    case ImGuiKey_LeftArrow: return VK_LEFT;   case ImGuiKey_RightArrow: return VK_RIGHT;
+    case ImGuiKey_UpArrow: return VK_UP;       case ImGuiKey_DownArrow: return VK_DOWN;
+    case ImGuiKey_PageUp: return VK_PRIOR;     case ImGuiKey_PageDown: return VK_NEXT;
+    case ImGuiKey_Home: return VK_HOME;        case ImGuiKey_End: return VK_END;
+    case ImGuiKey_Insert: return VK_INSERT;    case ImGuiKey_Space: return VK_SPACE;
+    default: return 0;
+    }
+}
+
+// A global hotkey: click, then press the combination. Escape cancels, Delete clears. Needs Ctrl, Alt, Shift or Win (or an F key).
+bool HotkeyRow(Settings& s, int a, const char* label, const char* tip) {
+    int* code = &s.af.hotkey[a];
+    int def = 0;
+    const bool hasDef = DefaultOf(code, def);
+    if (g_resetAll) { if (hasDef && *code != def) { *code = def; return true; } return false; }
+    if (!Vis(label, tip)) return false;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float w = ImGui::GetContentRegionAvail().x, h = S(kRowH), cw = w - S(kRst);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float x0 = p.x + w * g_labelFrac;
+    const bool differs = hasDef && *code != def;
+    bool changed = false;
+    ImGui::PushID(label);
+    RowLabel(dl, p, h, label, x0 - p.x - S(10), kDim);
+    ImGui::SetCursorScreenPos(ImVec2(x0, p.y + S(1)));
+    const bool armed = g_hkArmed == a;
+    const std::string txt = armed ? "press the keys..." : appfeat::HotkeyText(*code);
+    if (ImGui::Button((txt + "##hk").c_str(), ImVec2(p.x + cw - x0, h - S(2)))) g_hkArmed = armed ? -1 : a;
+    Tip(tip);
+    if (armed) {
+        ImGuiIO& io = ImGui::GetIO();
+        appfeat::CaptureHotkeys(true);
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) g_hkArmed = -1;
+        else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) { *code = 0; changed = true; g_hkArmed = -1; }
+        else for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END; k++) {
+            const int vk = VkFromKey((ImGuiKey)k);
+            if (!vk || !ImGui::IsKeyPressed((ImGuiKey)k, false)) continue;
+            const int mods = (io.KeyCtrl ? MOD_CONTROL : 0) | (io.KeyAlt ? MOD_ALT : 0) | (io.KeyShift ? MOD_SHIFT : 0) | (io.KeySuper ? MOD_WIN : 0);
+            if (!mods && !(vk >= VK_F1 && vk <= VK_F12)) continue;      // a bare letter would take it away from every program
+            *code = mods << 16 | vk; changed = true; g_hkArmed = -1;
+            break;
+        }
+        if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) g_hkArmed = -1;
+    }
+    if (differs && !changed && ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) { *code = def; changed = true; }
+    if (differs && !changed && ResetGlyph(ImVec2(p.x + cw, p.y), h, appfeat::HotkeyText(def).c_str())) { *code = def; changed = true; }
+    ImGui::PopID();
+    if (const int st = appfeat::HotkeyStatus(a, s)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.93f, 0.55f, 0.5f, 1));
+        ImGui::SetCursorScreenPos(ImVec2(x0, ImGui::GetCursorScreenPos().y));
+        ImGui::TextUnformatted(st == 1 ? "Another program already uses this combination." : "Another overcast hotkey already uses this combination.");
+        ImGui::PopStyleColor();
+    }
+    return changed;
+}
+
+// One line of the schedule: a time of day and the preset that starts then
+bool SchedRow(Settings& s, int i) {
+    char label[24];
+    snprintf(label, sizeof label, "starting at %d", i + 1);
+    int& tm = s.af.schedTime[i];
+    int& pr = s.af.schedPreset[i];
+    if (g_resetAll) { bool c = tm != g_def.af.schedTime[i] || pr != g_def.af.schedPreset[i]; tm = g_def.af.schedTime[i]; pr = g_def.af.schedPreset[i]; return c; }
+    if (!Vis(label, "schedule time of day morning evening night preset")) return false;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float w = ImGui::GetContentRegionAvail().x, h = S(kRowH), cw = w - S(kRst);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float x0 = p.x + w * g_labelFrac;
+    bool changed = false;
+    ImGui::PushID(i);
+    RowLabel(dl, p, h, label, x0 - p.x - S(10), kDim);
+    ImGui::SetCursorScreenPos(ImVec2(x0, p.y));
+    ImGui::SetNextItemWidth(S(74));
+    char cur[8];
+    snprintf(cur, sizeof cur, "%02d:%02d", tm / 60, tm % 60);
+    if (ImGui::BeginCombo("##time", cur, ImGuiComboFlags_HeightLarge)) {
+        for (int m = 0; m < 1440; m += 15) {
+            char t[8];
+            snprintf(t, sizeof t, "%02d:%02d", m / 60, m % 60);
+            if (ImGui::Selectable(t, m == tm)) { tm = m; changed = true; }
+            if (m == tm) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    Tip("When this preset starts. The one with the latest time that has passed is in force.");
+    ImGui::SameLine(0, S(6));
+    ImGui::SetNextItemWidth(p.x + cw - ImGui::GetCursorScreenPos().x);
+    if (ImGui::BeginCombo("##preset", pr < 0 ? "off" : kPresetNames[std::min(pr, kPresetCount - 1)], ImGuiComboFlags_HeightLarge)) {
+        if (ImGui::Selectable("off", pr < 0)) { pr = -1; changed = true; }
+        for (int k = 0; k < kPresetCount; k++) if (ImGui::Selectable(kPresetNames[k], pr == k)) { pr = k; changed = true; }
+        ImGui::EndCombo();
+    }
+    Tip("The weather that starts at this time. Off leaves the time unused.");
+    ImGui::PopID();
+    return changed;
+}
+
+bool FocusRow(Settings& s) {
+    if (g_resetAll || !Vis("focus timer", "focus timer pomodoro study minutes rain")) return false;
+    static const char* names[] = {"25 minutes", "50 minutes", "stop"};
+    const int hit = Segments(names, appfeat::FocusActive() ? 3 : 2, -1);
+    if (hit == 0) appfeat::FocusStart(25);
+    else if (hit == 1) appfeat::FocusStart(50);
+    else if (hit == 2) appfeat::FocusStop();
+    if (appfeat::FocusActive()) {
+        const int left = (int)appfeat::FocusRemaining();
+        ImGui::TextColored(V4(kAccent), "Focusing: %d:%02d left", left / 60, left % 60);
+    }
+    return false;
 }
 
 void PageSystem(Settings& s, bool& ch, bool& wt) {
     Section("BEHAVIOUR");
     ch |= Toggle("windows are roofs", &s.windowsAreRoofs, "Rain and snow land on window edges and pile up there.");
-    ch |= Toggle("cursor plays with the weather", &s.cursorInteracts, "Your cursor wipes fog off the glass and disturbs drops.");
+    ch |= Toggle("wallpaper mode (behind windows)", &s.wallpaperMode, "Places the weather behind your open windows on the desktop wallpaper layer instead of over them.");
+    ch |= Toggle("cursor plays with the weather", &s.cursorInteracts, "Your cursor wipes fog and frost off the glass, disturbs drops, and brushes snow drifts.");
+    ch |= Slider("depth parallax", &s.parallax, 0, 1, U_PCT, "Subtle 3D depth shift across rain, snow, haze and clouds as your cursor moves.");
+    ch |= Toggle("breathe on the glass", &s.breath, "Hold the middle mouse button to fog a patch of the glass with your breath. It fades, and the cursor can draw in it.");
     ch |= Toggle("keep focused window clear", &s.keepFocusClear, "The window you are working in stays free of weather.");
     ch |= Toggle("hide in fullscreen apps", &s.pauseFullscreen, "Pauses the weather while a game or video fills the screen.");
     ch |= Toggle("show in screen sharing", &s.showInCapture, "Discord, OBS and screenshots will show the weather too. Off hides it from them.");
-    static bool autoStart = g_snap ? false : AutoStartGet();
-    if (Toggle("start with Windows", &autoStart, "Starts overcast when you sign in.") && !g_snap) AutoStartSet(autoStart);
+    static bool autoStart = false;
+    static double nextAutoCheck = -1;
+    if (!g_snap && ImGui::GetTime() > nextAutoCheck) { autoStart = AutoStartGet(); nextAutoCheck = ImGui::GetTime() + 2.0; }
+    if (Toggle("start with Windows", &autoStart, "Starts overcast when you sign in.") && !g_snap) { AutoStartSet(autoStart); nextAutoCheck = ImGui::GetTime() + 2.0; }
     Section("PERFORMANCE", true);
     static const char* caps[] = {"monitor refresh rate", "120 fps", "60 fps", "30 fps"};
     static const int values[] = {0, 120, 60, 30};
     ch |= Choice("frame rate", &s.fpsCap, caps, 4, values, "Lower it to save power and graphics card time.");
+    ch |= Toggle("half-res temporal atmosphere", &s.halfResAtmo, "Renders storm clouds, ground fog and time-of-day grading at half resolution with smooth temporal blending to save GPU time on 4K or high-refresh displays.");
+    Section("BATTERY", true);
+    static const char* bm[] = {"never", "whenever on battery", "on low battery"};
+    ch |= Choice("save power", &s.af.batteryMode, bm, 3, nullptr, "Caps the frame rate and lightens the weather while the laptop runs on battery. Low battery means below 20% or Windows battery saver.");
+    static const char* bf[] = {"30 fps", "60 fps", "120 fps"};
+    static const int bv[] = {30, 60, 120};
+    ch |= Choice("frame rate on battery", &s.af.batteryFps, bf, 3, bv, "The frame rate limit while saving power.");
+    ch |= Toggle("lighter weather on battery", &s.af.batteryQuality, "Standard drops and about a third fewer rain and snow particles while saving power.");
+    if (!g_searching && !g_resetAll) Note(appfeat::BatteryText(s).c_str());
+    Section("HOTKEYS", true);
+    ch |= Toggle("global hotkeys", &s.af.hotkeys, "Keyboard shortcuts that work in any program.");
+    if (s.af.hotkeys || g_resetAll) {
+        ch |= HotkeyRow(s, appfeat::kNextPreset, "next preset", "Click, then press the keys (with Ctrl, Alt, Shift or Win). Delete clears, Escape cancels.");
+        ch |= HotkeyRow(s, appfeat::kPrevPreset, "previous preset", "Click, then press the keys (with Ctrl, Alt, Shift or Win). Delete clears, Escape cancels.");
+        ch |= HotkeyRow(s, appfeat::kClearGlass, "clear the glass", "Wipes every drop and all the fog off the glass at once.");
+        ch |= HotkeyRow(s, appfeat::kToggleLyrics, "toggle lyrics", "Shows or hides the lyrics.");
+        ch |= HotkeyRow(s, appfeat::kTogglePause, "pause the weather", "Pauses and resumes the weather.");
+        ch |= HotkeyRow(s, appfeat::kSaveClip, "save snapshot", "Saves a PNG screenshot of the desktop with the current weather to Pictures\\overcast.");
+    }
+    Section("SCHEDULE");
+    ch |= Toggle("weather by time of day", &s.af.schedule, "Switches to a preset when its time comes, say foggy mornings, rainy evenings and stormy nights. You can still change the weather by hand in between.");
+    if (s.af.schedule || g_resetAll) {
+        for (int i = 0; i < 4; i++) ch |= SchedRow(s, i);
+        if (!g_searching && !g_resetAll) Note(appfeat::ScheduleText(s).c_str());
+    }
+    Section("FOCUS TIMER");
+    FocusRow(s);
+    {
+        float fr = s.af.focusRain / 100.0f;
+        if (Slider("focus rain", &fr, 0.1f, 1.0f, U_PCT, "How dense the rain gets during a focus session. It also plays the rain sound, and fades out gently over the last minute.")) { s.af.focusRain = (int)std::lround(fr * 100); ch = true; }
+    }
+    Section("PER-MONITOR", true);
+    {
+        int nMon = g_snap ? 2 : std::clamp(GetSystemMetrics(SM_CMONITORS), 1, 4);
+        if (!g_searching && !g_resetAll && Vis("per monitor", "monitor screen multi display intensity preset")) {
+            for (int m = 0; m < nMon; m++) {
+                ImGui::PushID(m + 200);
+                char enLbl[32]; snprintf(enLbl, sizeof enLbl, "screen %d active", m + 1);
+                ch |= Toggle(enLbl, &s.monEnabled[m], "Enable or hide the weather on this screen.");
+                if (s.monEnabled[m]) {
+                    char scLbl[32]; snprintf(scLbl, sizeof scLbl, "screen %d intensity", m + 1);
+                    ch |= Slider(scLbl, &s.monScale[m], 0.0f, 1.5f, U_PCT, "Scale weather density independently on this screen.");
+                    char prLbl[32]; snprintf(prLbl, sizeof prLbl, "screen %d preset", m + 1);
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    const float w = ImGui::GetContentRegionAvail().x, h = S(kRowH), cw = w - S(kRst);
+                    const ImVec2 p = ImGui::GetCursorScreenPos();
+                    const float x0 = p.x + w * g_labelFrac;
+                    RowLabel(dl, p, h, prLbl, x0 - p.x - S(10), kDim);
+                    ImGui::SetCursorScreenPos(ImVec2(x0, p.y));
+                    ImGui::SetNextItemWidth(p.x + cw - x0);
+                    const char* curN = (s.monPreset[m] >= 0 && s.monPreset[m] < kPresetCount) ? kPresetNames[s.monPreset[m]] : "follow global";
+                    if (ImGui::BeginCombo("##mpr", curN, ImGuiComboFlags_HeightLarge)) {
+                        if (ImGui::Selectable("follow global", s.monPreset[m] < 0)) { s.monPreset[m] = -1; ch = true; }
+                        for (int k = 0; k < kPresetCount; k++)
+                            if (ImGui::Selectable(kPresetNames[k], s.monPreset[m] == k)) { s.monPreset[m] = k; ch = true; }
+                        ImGui::EndCombo();
+                    }
+                    Tip("Run a different built-in preset on this screen, or follow the global weather.");
+                }
+                ImGui::PopID();
+            }
+        }
+    }
+    Section("PER-APP RULES", true);
+    if (!g_searching && !g_resetAll && Vis("app rules", "per app rules exe pause clarity preset window")) {
+        static char newExe[64] = "";
+        static const char* kRuleActs[] = {"pause", "high clarity", "preset"};
+        for (size_t ri = 0; ri < s.af.appRules.size();) {
+            auto& r = s.af.appRules[ri];
+            ImGui::PushID((int)ri + 400);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextColored(V4(kText), "%s", r.exe.c_str());
+            ImGui::SameLine(S(145));
+            ImGui::SetNextItemWidth(S(102));
+            if (ImGui::BeginCombo("##act", kRuleActs[std::clamp(r.action, 0, 2)])) {
+                for (int a = 0; a < 3; a++) if (ImGui::Selectable(kRuleActs[a], r.action == a)) { r.action = a; ch = true; }
+                ImGui::EndCombo();
+            }
+            if (r.action == 1) {
+                ImGui::SameLine(0, S(6));
+                ImGui::SetNextItemWidth(S(96));
+                int pct = (int)std::lround(r.clarity * 100);
+                if (ImGui::SliderInt("##cl", &pct, 10, 100, "%d%%")) { r.clarity = pct / 100.0f; ch = true; }
+            } else if (r.action == 2) {
+                ImGui::SameLine(0, S(6));
+                ImGui::SetNextItemWidth(S(120));
+                if (ImGui::BeginCombo("##rp", kPresetNames[std::clamp(r.preset, 0, kPresetCount - 1)], ImGuiComboFlags_HeightLarge)) {
+                    for (int k = 0; k < kPresetCount; k++) if (ImGui::Selectable(kPresetNames[k], r.preset == k)) { r.preset = k; ch = true; }
+                    ImGui::EndCombo();
+                }
+            }
+            ImGui::SameLine(0, S(6));
+            bool del = ImGui::Button("x##del");
+            ImGui::PopID();
+            if (del) { s.af.appRules.erase(s.af.appRules.begin() + ri); ch = true; }
+            else ri++;
+        }
+        if (s.af.appRules.size() < 16) {
+            ImGui::SetNextItemWidth(S(180));
+            ImGui::InputTextWithHint("##addexe", "app.exe (e.g. vlc.exe)", newExe, sizeof newExe);
+            ImGui::SameLine(0, S(6));
+            if (ImGui::Button("Add rule") && newExe[0]) {
+                AppFeatures::AppRule nr;
+                nr.exe = newExe;
+                for (char& c : nr.exe) c = (char)tolower((unsigned char)c);
+                s.af.appRules.push_back(std::move(nr));
+                newExe[0] = 0;
+                ch = true;
+            }
+            const auto& rec = appfeat::RecentApps();
+            if (!rec.empty()) {
+                ImGui::SameLine(0, S(6));
+                ImGui::SetNextItemWidth(S(130));
+                if (ImGui::BeginCombo("##recent", "from recent...")) {
+                    for (const auto& ex : rec) {
+                        if (ImGui::Selectable(ex.c_str())) {
+                            bool exists = false;
+                            for (const auto& r : s.af.appRules) if (r.exe == ex) { exists = true; break; }
+                            if (!exists) { AppFeatures::AppRule nr; nr.exe = ex; s.af.appRules.push_back(std::move(nr)); ch = true; }
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+        }
+        Note("Rules match the focused app's executable name and pause the weather, raise viewability, or switch presets while it is in focus.");
+    }
     if (!g_searching && !g_resetAll) {
         Section("GOOD TO KNOW");
-        Note("Ctrl + Alt + W pauses and resumes the weather.\nRight-click or double-click a setting to reset it; Ctrl + click a slider to type a number.\nWith the keyboard: arrows move between rows, Left and Right change a slider, Delete resets it.\nCtrl + PageUp and Ctrl + PageDown switch pages, Ctrl + F searches.\nRight-click a saved preset to overwrite or delete it. The tray icon opens this window; right-click it for presets.");
+        Note("Ctrl + Alt + W pauses and resumes the weather (hotkeys can be changed above).\nDouble-click a slider or right-click a toggle/choice to reset it; right-click or Ctrl + click a slider to type a value.\nWith the keyboard: arrows move between rows, Left and Right change a slider, Delete resets it.\nCtrl + PageUp and Ctrl + PageDown switch pages, Ctrl + F searches.\nRight-click a saved preset to overwrite or delete it. Left-click the tray icon for quick controls, right-click for the menu.");
         ImGui::Dummy(ImVec2(0, S(8)));
         if (ImGui::Button("Reset all weather values to defaults")) {
             s.ApplyPreset(-1);                 // behaviour, sound, lyrics and the window's own state stay; the weather goes back to defaults
@@ -1342,7 +2041,7 @@ int g_flyW = 0, g_flyH = 0;
 ComPtr<ID3D11ShaderResourceView> g_cover;
 uint32_t g_coverArt = 0, g_coverTrack = 0;
 bool g_flyOpenSettings = false;
-constexpr float kFlyW = 360, kFlyH = 548;
+constexpr float kFlyW = 372, kFlyH = 640;
 
 void FlyHide() {
     if (!g_flyVisible) return;
@@ -1379,6 +2078,54 @@ void FlyCreateRT() {
     g_gpu.device->CreateRenderTargetView(back.Get(), nullptr, &g_flyRtv);
 }
 
+void BuildFonts(ImGuiIO& io, ImFont*& fText, ImFont*& fMono, ImFont*& fTitle) {
+    auto exists = [](const std::string& f) { return !f.empty() && GetFileAttributesA(f.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    std::string sysFonts = "C:\\Windows\\Fonts\\";
+    if (PWSTR fp = nullptr; SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Fonts, 0, nullptr, &fp)) && fp) {
+        sysFonts = Narrow(fp) + "\\";
+        CoTaskMemFree(fp);
+    }
+    char local[MAX_PATH] = "";
+    GetEnvironmentVariableA("LOCALAPPDATA", local, MAX_PATH);
+    std::string userFonts = local[0] ? std::string(local) + "\\Microsoft\\Windows\\Fonts\\" : "";
+    std::string exeFonts = Narrow(ExeDir()) + "\\fonts\\";
+    auto findFont = [&](std::initializer_list<const char*> names) -> std::string {
+        for (const char* nm : names)
+            for (const std::string& dir : {exeFonts, userFonts, sysFonts})
+                if (exists(dir + nm)) return dir + nm;
+        return {};
+    };
+    std::string text = findFont({"SegUIVar.ttf", "segoeui.ttf", "arial.ttf"});
+    std::string mono = findFont({"JetBrainsMonoNerdFont-Regular.ttf", "JetBrainsMono-Regular.ttf", "CascadiaMono.ttf", "consola.ttf"});
+    std::string title = findFont({"seguisb.ttf", "SegUIVar.ttf", "segoeui.ttf"});
+    std::string cjk = findFont({"YuGothM.ttc", "meiryo.ttc", "msyh.ttc"});
+
+    // Build extended glyph ranges: Basic + Latin-1 + Latin Extended + Cyrillic + punctuation (fixes ???? on international titles!)
+    static ImVector<ImWchar> ranges;
+    if (ranges.empty()) {
+        ImFontGlyphRangesBuilder b;
+        b.AddRanges(io.Fonts->GetGlyphRangesDefault());
+        b.AddRanges(io.Fonts->GetGlyphRangesCyrillic());
+        static const ImWchar ext[] = {0x0100, 0x024F, 0x2010, 0x2026, 0};
+        b.AddRanges(ext);
+        b.BuildRanges(&ranges);
+    }
+    ImFontConfig cfg;
+    cfg.OversampleH = 2; cfg.OversampleV = 2;
+    fText = !text.empty() ? io.Fonts->AddFontFromFileTTF(text.c_str(), std::round(16.0f * g_sc), &cfg, ranges.Data) : nullptr;
+    if (!fText) fText = io.Fonts->AddFontDefault();
+    else if (!cjk.empty()) {
+        ImFontConfig mcfg = cfg; mcfg.MergeMode = true; mcfg.OversampleH = 1; mcfg.OversampleV = 1;
+        io.Fonts->AddFontFromFileTTF(cjk.c_str(), std::round(15.5f * g_sc), &mcfg, io.Fonts->GetGlyphRangesJapanese());
+    }
+    fMono = !mono.empty() ? io.Fonts->AddFontFromFileTTF(mono.c_str(), std::round(12.0f * g_sc), &cfg, ranges.Data) : fText;
+    fTitle = !title.empty() ? io.Fonts->AddFontFromFileTTF(title.c_str(), std::round(21.0f * g_sc), &cfg, ranges.Data) : fText;
+    if (!fMono) fMono = fText;
+    if (!fTitle) fTitle = fText;
+}
+
+ImFont *g_flyText{}, *g_flyMono{}, *g_flyTitle{};
+
 bool FlyInit() {
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = FlyProc;
@@ -1390,12 +2137,11 @@ bool FlyInit() {
     g_fly = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"overcast", WS_POPUP, 0, 0, g_flyW, g_flyH,
                             nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_fly) return false;
-    // Windows 11: rounded corners and the system shadow, a dark hairline border
-    DWORD corner = 2;   // DWMWCP_ROUND
+    DWORD corner = 3;   // DWMWCP_ROUNDSMALL (crisp pixel-harmonized corner)
     DwmSetWindowAttribute(g_fly, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof corner);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_fly, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
-    COLORREF border = RGB(46, 49, 58);
+    COLORREF border = RGB(88, 101, 255);
     DwmSetWindowAttribute(g_fly, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof border);
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1406,10 +2152,13 @@ bool FlyInit() {
     if (FAILED(g_gpu.factory->CreateSwapChainForHwnd(g_gpu.device.Get(), g_fly, &sd, nullptr, nullptr, &g_flySwap))) return false;
     FlyCreateRT();
     g_mainCtx = ImGui::GetCurrentContext();
-    g_flyCtx = ImGui::CreateContext(ImGui::GetIO().Fonts);   // same fonts as the settings window
+    // Own font atlas per DX11 ImGui backend so TexID never aliases or double-frees across contexts!
+    g_flyCtx = ImGui::CreateContext();
     ImGui::SetCurrentContext(g_flyCtx);
-    ImGui::GetIO().IniFilename = nullptr;
-    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    ImGuiIO& fio = ImGui::GetIO();
+    fio.IniFilename = nullptr;
+    fio.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    BuildFonts(fio, g_flyText, g_flyMono, g_flyTitle);
     Style();
     ImGui_ImplWin32_Init(g_fly);
     ImGui_ImplDX11_Init(g_gpu.device.Get(), g_gpu.ctx.Get());
@@ -1430,22 +2179,24 @@ void FlyPlace(HWND trayWnd, UINT trayId) {
     const RECT wa = mi.rcWork, mr = mi.rcMonitor;
     const int W = g_flyW, H = g_flyH, gap = (int)S(12);
     int x = a.x - W / 2, y;
-    if (wa.bottom < mr.bottom) y = wa.bottom - H - gap;                     // taskbar at the bottom
-    else if (wa.top > mr.top) y = wa.top + gap;                             // at the top
-    else if (wa.left > mr.left) { x = wa.left + gap; y = a.y - H / 2; }     // left
+    if (wa.bottom < mr.bottom) y = wa.bottom - H - gap;
+    else if (wa.top > mr.top) y = wa.top + gap;
+    else if (wa.left > mr.left) { x = wa.left + gap; y = a.y - H / 2; }
     else if (wa.right < mr.right) { x = wa.right - W - gap; y = a.y - H / 2; }
-    else y = a.y > (mr.top + mr.bottom) / 2 ? a.y - H - gap * 2 : a.y + gap * 2;   // auto-hidden taskbar
-    x = std::clamp(x, (int)wa.left + gap, (int)wa.right - W - gap);
-    y = std::clamp(y, (int)wa.top + gap, (int)wa.bottom - H - gap);
+    else y = a.y > (mr.top + mr.bottom) / 2 ? a.y - H - gap * 2 : a.y + gap * 2;
+    int minX = (int)wa.left + gap, maxX = (int)wa.right - W - gap;
+    int minY = (int)wa.top + gap, maxY = (int)wa.bottom - H - gap;
+    x = minX <= maxX ? std::clamp(x, minX, maxX) : (int)wa.left;
+    y = minY <= maxY ? std::clamp(y, minY, maxY) : (int)wa.top;
     SetWindowPos(g_fly, HWND_TOPMOST, x, y, W, H, SWP_SHOWWINDOW);
 }
 
 // The playing song's cover, decoded once per change.
 ID3D11ShaderResourceView* Cover(const NowPlaying& np, ID3D11Device* dev) {
-    if (np.art.empty()) { g_cover.Reset(); g_coverArt = 0; return nullptr; }
+    if (!np.HasArt()) { g_cover.Reset(); g_coverArt = 0; return nullptr; }
     if (np.artId != g_coverArt || np.trackId != g_coverTrack) {
         g_coverArt = np.artId; g_coverTrack = np.trackId;
-        g_cover = DecodeImage(np.art.data(), np.art.size(), dev);
+        g_cover = DecodeImage(np.art->data(), np.art->size(), dev);
     }
     return g_cover.Get();
 }
@@ -1467,30 +2218,31 @@ void TextFit(ImDrawList* dl, ImFont* f, ImVec2 p, ImU32 col, const std::string& 
     TextAt(dl, f, p, col, (s + "...").c_str());
 }
 
-// a small round icon button; draw(dl, centre, colour) paints the glyph
+// a crisp pixel-beveled square icon button
 template <class F> bool IconButton(const char* id, float d, F draw, const char* tip = nullptr) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool c = ImGui::InvisibleButton(id, ImVec2(d, d));
     bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 ctr(p.x + d * 0.5f, p.y + d * 0.5f);
-    dl->AddCircleFilled(ctr, d * 0.5f, held ? kAccentDeep : hov ? IM_COL32(44, 47, 57, 255) : IM_COL32(31, 33, 41, 255), 24);
-    draw(dl, ctr, hov ? kText : IM_COL32(200, 203, 212, 255));
+    PixelBox(dl, p, ImVec2(p.x + d, p.y + d), held ? kAccentDeep : hov ? kPanelHi : kPanel, hov || held ? kIconEdge : kLine, hov ? Alpha(kIce, 0.35f) : 0, 2.0f);
+    draw(dl, ctr, hov ? kGold : kText);
     FocusRing(p, ImVec2(p.x + d, p.y + d));
     if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     if (tip) Tip(tip);
     return c;
 }
 
-// a pill-shaped text button
+// a pixel-beveled text button
 bool PillButton(const char* label, ImVec2 size, bool primary = false) {
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool c = ImGui::InvisibleButton(label, size);
     bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImU32 bg = primary ? (held ? kAccentDeep : hov ? IM_COL32(222, 100, 102, 255) : kAccent)
-                       : (held ? kAccentDeep : hov ? IM_COL32(44, 47, 57, 255) : IM_COL32(31, 33, 41, 255));
-    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), bg, size.y * 0.5f);
+    ImU32 bg = primary ? (held ? kAccentDeep : hov ? kAccent : kIconEdge)
+                       : (held ? kAccentDeep : hov ? kPanelHi : kPanel);
+    ImU32 bd = primary ? (hov ? kIce : kAccent) : (hov ? kIconEdge : kLine);
+    PixelBox(dl, p, ImVec2(p.x + size.x, p.y + size.y), bg, bd, primary ? Alpha(kGlint, 0.4f) : (hov ? Alpha(kIce, 0.3f) : 0), 2.0f);
     std::string bare = Bare(label);
     ImVec2 ts = Measure(g_fText, bare.c_str());
     TextAt(dl, g_fText, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f - S(1)), primary || hov ? IM_COL32(255, 255, 255, 255) : kText, bare.c_str());
@@ -1505,8 +2257,12 @@ void FlyLabel(const char* t) {
     float w = ImGui::GetContentRegionAvail().x;
     ImVec2 ts = Measure(g_fMono, t);
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    TextAt(dl, g_fMono, p, kDim, t);
-    dl->AddRectFilled(ImVec2(p.x + ts.x + S(10), p.y + ts.y * 0.5f), ImVec2(p.x + w, p.y + ts.y * 0.5f + S(1)), kLine);
+    bool warm = strstr(t, "LYRIC") != nullptr;
+    ImU32 col = warm ? kGold : kAccent;
+    dl->AddRectFilled(ImVec2(std::round(p.x), std::round(p.y + ts.y * 0.5f - S(2))),
+                      ImVec2(std::round(p.x + S(4)), std::round(p.y + ts.y * 0.5f + S(2))), col);
+    TextAt(dl, g_fMono, ImVec2(p.x + S(9), p.y), col, t);
+    dl->AddRectFilled(ImVec2(p.x + S(9) + ts.x + S(8), p.y + ts.y * 0.5f), ImVec2(p.x + w, p.y + ts.y * 0.5f + S(1)), kLine);
     ImGui::Dummy(ImVec2(w, ts.y + S(4)));
 }
 
@@ -1523,6 +2279,12 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
     ImGui::Begin("##fly", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                        ImGuiWindowFlags_NoScrollWithMouse);
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    // Atmospheric midnight storm gradient + crisp cobalt outer frame on the flyout
+    {
+        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        dl->AddRectFilledMultiColor(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), kBg, kBg, kBgBot, kBgBot);
+        dl->AddRect(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), Alpha(kIconEdge, 0.7f), 0, 0, S(1));
+    }
     const float W = ImGui::GetContentRegionAvail().x;
     const double now = NowSeconds();
     float dtime = ImGui::GetIO().DeltaTime;
@@ -1540,8 +2302,9 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
         if (ImGui::InvisibleButton("##live", ImVec2(pw, ph))) { paused = !paused; changed = true; }
         bool hov = ImGui::IsItemHovered();
         Tip(paused ? "Weather is paused. Click to resume (Ctrl+Alt+W)." : "Weather is running. Click to pause (Ctrl+Alt+W).");
-        dl->AddRectFilled(a, b, hov ? IM_COL32(40, 43, 52, 255) : IM_COL32(28, 30, 37, 255), ph * 0.5f);
-        dl->AddCircleFilled(ImVec2(a.x + S(11), a.y + ph * 0.5f), S(3.2f), paused ? kDim : IM_COL32(110, 214, 140, 255), 12);
+        PixelBox(dl, a, b, hov ? kPanelHi : kPanel, paused ? kLine : kIconEdge, paused ? 0 : Alpha(kIce, 0.35f), 2.0f);
+        dl->AddRectFilled(ImVec2(std::round(a.x + S(9)), std::round(a.y + ph * 0.5f - S(2.5f))),
+                          ImVec2(std::round(a.x + S(14)), std::round(a.y + ph * 0.5f + S(2.5f))), paused ? kDim : kIce);
         TextAt(dl, g_fMono, ImVec2(a.x + S(19), a.y + (ph - ts.y) * 0.5f), paused ? kDim : kText, st);
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + S(30)));
@@ -1554,17 +2317,16 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
         ImVec2 p = ImGui::GetCursorScreenPos();
         const float ch = S(96), art = S(64), pad = S(12);
         ImVec2 q(p.x + W, p.y + ch);
-        dl->AddRectFilled(p, q, kPanel, S(12));
+        PixelBox(dl, p, q, kPanel, kLine, Alpha(kIconEdge, 0.35f), 2.0f);
         ImVec2 a0(p.x + pad, p.y + pad), a1(a0.x + art, a0.y + art);
         ID3D11ShaderResourceView* cov = song ? Cover(np, dev) : nullptr;
-        if (cov) dl->AddImageRounded((ImTextureID)cov, a0, a1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, S(8));
-        else {
-            dl->AddRectFilled(a0, a1, IM_COL32(30, 33, 41, 255), S(8));
-            // a quiet note glyph
-            ImVec2 c((a0.x + a1.x) * 0.5f, (a0.y + a1.y) * 0.5f);
-            dl->AddCircleFilled(ImVec2(c.x - S(5), c.y + S(8)), S(6), IM_COL32(70, 75, 90, 255), 16);
-            dl->AddRectFilled(ImVec2(c.x, c.y - S(14)), ImVec2(c.x + S(2.5f), c.y + S(8)), IM_COL32(70, 75, 90, 255));
-            dl->AddRectFilled(ImVec2(c.x, c.y - S(14)), ImVec2(c.x + S(10), c.y - S(10)), IM_COL32(70, 75, 90, 255), S(1));
+        if (cov) {
+            dl->AddImage((ImTextureID)cov, a0, a1);
+            PixelBox(dl, a0, a1, 0, Alpha(kIconEdge, 0.75f), 0, 1.0f);
+        } else {
+            PixelBox(dl, a0, a1, IM_COL32(18, 24, 46, 255), Alpha(kIconEdge, 0.7f), Alpha(kIce, 0.25f), 2.0f);
+            // Crisp pixel-art music note matching res/overcast.png
+            PixelGlyph(dl, ImVec2(a0.x + (art - S(28)) * 0.5f, a0.y + (art - S(28)) * 0.5f), S(4), 3, kGold, kGlint);
         }
         const float tx = a1.x + S(12), tw = q.x - pad - tx;
         if (song) {
@@ -1593,8 +2355,8 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
             // progress
             float fr = dur > 1 ? (float)Clamp01(pos / dur) : 0;
             float by = p.y + ch - S(12);
-            dl->AddRectFilled(ImVec2(p.x + pad, by), ImVec2(q.x - pad, by + S(3)), IM_COL32(40, 43, 52, 255), S(2));
-            dl->AddRectFilled(ImVec2(p.x + pad, by), ImVec2(p.x + pad + (q.x - p.x - 2 * pad) * fr, by + S(3)), kAccent, S(2));
+            dl->AddRectFilled(ImVec2(p.x + pad, by), ImVec2(q.x - pad, by + S(3)), IM_COL32(32, 38, 60, 255), S(1));
+            dl->AddRectFilled(ImVec2(p.x + pad, by), ImVec2(p.x + pad + (q.x - p.x - 2 * pad) * fr, by + S(3)), kGold, S(1));
         } else {
             TextAt(dl, g_fText, ImVec2(tx, a0.y + S(6)), kText, "Nothing playing");
             ImGui::PushClipRect(ImVec2(tx, a0.y), ImVec2(q.x - pad, q.y), true);
@@ -1632,10 +2394,11 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
         ImGuiID kid = ImGui::GetID("##lyknob");
         float k = Approach(stg->GetFloat(kid, s.ly.enabled ? 1.f : 0.f), s.ly.enabled ? 1.f : 0.f, 18.f, dtime);
         stg->SetFloat(kid, k);
-        ImVec4 off = V4(IM_COL32(48, 51, 61, 255)), on = V4(kAccent);
-        dl->AddRectFilled(ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f),
-                          ImGui::ColorConvertFloat4ToU32(ImVec4(Lerp(off.x, on.x, k), Lerp(off.y, on.y, k), Lerp(off.z, on.z, k), 1)), sh * 0.5f);
-        dl->AddCircleFilled(ImVec2(sx + sh * 0.5f + (sw - sh) * k, cy), sh * 0.5f - S(2.5f), IM_COL32(244, 240, 238, 255), 20);
+        ImVec4 off = V4(IM_COL32(22, 28, 50, 255)), on = V4(kAccent);
+        ImU32 tr = ImGui::ColorConvertFloat4ToU32(ImVec4(Lerp(off.x, on.x, k), Lerp(off.y, on.y, k), Lerp(off.z, on.z, k), 1));
+        PixelBox(dl, ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f), tr, s.ly.enabled ? kIconEdge : kLine, s.ly.enabled ? Alpha(kGlint, 0.35f) : 0, 2.0f);
+        float kx = sx + sh * 0.5f + (sw - sh) * k, kr = std::round(sh * 0.5f - S(3.0f));
+        PixelBox(dl, ImVec2(std::round(kx - kr), std::round(cy - kr)), ImVec2(std::round(kx + kr), std::round(cy + kr)), s.ly.enabled ? kGold : IM_COL32(204, 214, 238, 255), s.ly.enabled ? kIconEdge : kFaint, 0, 1.0f);
         if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rh + S(4)));
 
@@ -1649,13 +2412,13 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
         auto minus = [](ImDrawList* d, ImVec2 c, ImU32 col) { d->AddRectFilled(ImVec2(c.x - S(5), c.y - S(0.9f)), ImVec2(c.x + S(5), c.y + S(0.9f)), col); };
         auto plus = [](ImDrawList* d, ImVec2 c, ImU32 col) { d->AddRectFilled(ImVec2(c.x - S(5), c.y - S(0.9f)), ImVec2(c.x + S(5), c.y + S(0.9f)), col);
                                                               d->AddRectFilled(ImVec2(c.x - S(0.9f), c.y - S(5)), ImVec2(c.x + S(0.9f), c.y + S(5)), col); };
-        if (IconButton("##later", bd, minus, "Lyrics 0.1 s later")) { s.ly.offset = std::round((s.ly.offset - 0.1f) * 10) / 10; changed = true; }
+        if (IconButton("##later", bd, minus, "Lyrics 0.1 s later")) { s.ly.offset = std::clamp(std::round((s.ly.offset - 0.1f) * 10) / 10, -2.0f, 2.0f); changed = true; }
         const char* offTxt = Fmt("%+.1f s", s.ly.offset);
         ImVec2 os = Measure(g_fMono, offTxt);
         float vw = S(62);
         TextAt(dl, g_fMono, ImVec2(bx + bd + (vw - os.x) * 0.5f, p.y + (bd - os.y) * 0.5f), std::abs(s.ly.offset) > 0.01f ? kText : kDim, offTxt);
         ImGui::SetCursorScreenPos(ImVec2(bx + bd + vw, p.y));
-        if (IconButton("##earlier", bd, plus, "Lyrics 0.1 s earlier")) { s.ly.offset = std::round((s.ly.offset + 0.1f) * 10) / 10; changed = true; }
+        if (IconButton("##earlier", bd, plus, "Lyrics 0.1 s earlier")) { s.ly.offset = std::clamp(std::round((s.ly.offset + 0.1f) * 10) / 10, -2.0f, 2.0f); changed = true; }
         ImGui::SetCursorScreenPos(ImVec2(p.x + W - S(92), p.y));
         if (PillButton("Re-sync##rs", ImVec2(S(92), bd))) sync::Resync();
         Tip("Forget the timing learned for this song and listen for the vocals again.");
@@ -1687,7 +2450,7 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
             if (ImGui::IsItemHovered()) hover = i;
         }
         ImGui::PopStyleVar();
-        int show = hover >= 0 ? hover : (s.userPreset.empty() ? s.preset : -1);
+        int show = hover >= 0 && hover < kPresetCount ? hover : (s.userPreset.empty() && s.preset >= 0 && s.preset < kPresetCount ? s.preset : -1);
         ImVec2 p = ImGui::GetCursorScreenPos();
         if (show >= 0) {
             TextAt(dl, g_fText, p, hover >= 0 ? kText : IM_COL32(255, 255, 255, 255), kPresetNames[show]);
@@ -1698,7 +2461,25 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
         } else {
             TextAt(dl, g_fText, p, kText, s.userPreset.empty() ? "Custom weather" : s.userPreset.c_str());
         }
-        ImGui::Dummy(ImVec2(W, g_fText->FontSize + S(6)));
+        ImGui::Dummy(ImVec2(W, g_fText->FontSize + S(4)));
+        // Show user-saved presets as compact quick-select pills right in the flyout!
+        if (g_userDirty) RefreshUser();
+        if (!g_user.empty()) {
+            float cx = p.x, cy = ImGui::GetCursorScreenPos().y, ph = S(22);
+            for (size_t i = 0; i < g_user.size() && i < 6; i++) {
+                const std::string& nm = g_user[i].first;
+                float bw = Measure(g_fMono, nm.c_str()).x + S(16);
+                if (cx + bw > p.x + W && cx > p.x) break;
+                ImGui::SetCursorScreenPos(ImVec2(cx, cy));
+                ImGui::PushID((int)i + 3000);
+                if (PillButton(nm.c_str(), ImVec2(bw, ph), s.userPreset == nm)) {
+                    if (s.ApplyUserPreset(nm)) changed = true;
+                }
+                ImGui::PopID();
+                cx += bw + S(5);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(p.x, cy + ph + S(6)));
+        }
 
         // viewability: five steps from cinematic to easy reading
         static const char* vn[5] = {"Full weather", "Cinematic", "Balanced", "Easy to read", "Barely there"};
@@ -1709,8 +2490,8 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
         TextAt(dl, g_fText, ImVec2(p.x + W - cs.x, p.y), kText, vn[cur]);
         float ty = p.y + g_fText->FontSize + S(14);
         const float x0 = p.x + S(8), x1 = p.x + W - S(8);
-        dl->AddRectFilled(ImVec2(x0, ty - S(1.5f)), ImVec2(x1, ty + S(1.5f)), IM_COL32(44, 47, 57, 255), S(2));
-        dl->AddRectFilled(ImVec2(x0, ty - S(1.5f)), ImVec2(x0 + (x1 - x0) * cur / 4.f, ty + S(1.5f)), kAccentDeep, S(2));
+        dl->AddRectFilled(ImVec2(x0, ty - S(2.0f)), ImVec2(x1, ty + S(2.0f)), kLine);
+        dl->AddRectFilled(ImVec2(x0, ty - S(2.0f)), ImVec2(x0 + (x1 - x0) * cur / 4.f, ty + S(2.0f)), kIconEdge);
         for (int i = 0; i < 5; i++) {
             float x = x0 + (x1 - x0) * i / 4.f;
             ImGui::SetCursorScreenPos(ImVec2(x - S(16), ty - S(14)));
@@ -1719,8 +2500,10 @@ void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
             bool hov = ImGui::IsItemHovered();
             if (hov) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); Tip(vn[i]); }
             ImGui::PopID();
-            dl->AddCircleFilled(ImVec2(x, ty), i == cur ? S(7.5f) : hov ? S(5.5f) : S(4.5f), i == cur ? kAccent : i < cur ? kAccentDeep : IM_COL32(64, 68, 80, 255), 20);
-            if (i == cur) dl->AddCircleFilled(ImVec2(x, ty), S(2.6f), IM_COL32(255, 240, 236, 255), 12);
+            float nr = std::round(i == cur ? S(6.5f) : hov ? S(5.0f) : S(4.0f));
+            ImVec2 na(std::round(x - nr), std::round(ty - nr)), nb(std::round(x + nr), std::round(ty + nr));
+            PixelBox(dl, na, nb, i == cur ? kGold : i < cur ? kAccent : IM_COL32(24, 30, 52, 255), i == cur ? kIconEdge : kLine, 0, 1.0f);
+            if (i == cur) dl->AddRectFilled(ImVec2(na.x + S(2), na.y + S(2)), ImVec2(na.x + S(4), na.y + S(4)), kGlint);
         }
         ImGui::SetCursorScreenPos(ImVec2(p.x, ty + S(18)));
         TextAt(dl, g_fMono, ImVec2(p.x, ty + S(10)), kFaint, "more weather");
@@ -1752,18 +2535,7 @@ void SetupContext() {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    auto exists = [](const char* f) { return GetFileAttributesA(f) != INVALID_FILE_ATTRIBUTES; };
-    const char* text = exists("C:\\Windows\\Fonts\\SegUIVar.ttf") ? "C:\\Windows\\Fonts\\SegUIVar.ttf" : "C:\\Windows\\Fonts\\segoeui.ttf";
-    const char* mono = exists("C:\\Windows\\Fonts\\CascadiaMono.ttf") ? "C:\\Windows\\Fonts\\CascadiaMono.ttf" : "C:\\Windows\\Fonts\\consola.ttf";
-    const char* title = exists("C:\\Windows\\Fonts\\seguisb.ttf") ? "C:\\Windows\\Fonts\\seguisb.ttf" : text;
-    ImFontConfig cfg;
-    cfg.OversampleH = 2; cfg.OversampleV = 2;
-    if (exists(text)) g_fText = io.Fonts->AddFontFromFileTTF(text, std::round(16.0f * g_sc), &cfg, io.Fonts->GetGlyphRangesDefault());
-    if (!g_fText) g_fText = io.Fonts->AddFontDefault();
-    if (exists(mono)) g_fMono = io.Fonts->AddFontFromFileTTF(mono, std::round(12.0f * g_sc), &cfg);
-    if (exists(title)) g_fTitle = io.Fonts->AddFontFromFileTTF(title, std::round(21.0f * g_sc), &cfg);
-    if (!g_fMono) g_fMono = g_fText;
-    if (!g_fTitle) g_fTitle = g_fText;
+    BuildFonts(io, g_fText, g_fMono, g_fTitle);
     Style();
     // test aid: OVERCAST_UI_TAB=n opens the settings window on that tab
     wchar_t tabEnv[8];
@@ -1771,16 +2543,19 @@ void SetupContext() {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 }
 
+HICON g_iconBig = nullptr, g_iconSm = nullptr;
 }
 
 bool Init() {
+    g_iconBig = AppIcon(GetSystemMetrics(SM_CXICON));
+    g_iconSm = AppIcon(GetSystemMetrics(SM_CXSMICON));
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = Proc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"overcast.settings";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = AppIcon(GetSystemMetrics(SM_CXICON));
-    wc.hIconSm = AppIcon(GetSystemMetrics(SM_CXSMICON));
+    wc.hIcon = g_iconBig;
+    wc.hIconSm = g_iconSm;
     RegisterClassExW(&wc);
     g_sc = GetDpiForSystem() / 96.0f;
     int w = (int)S(920), h = (int)S(680);
@@ -1789,14 +2564,14 @@ bool Init() {
     h = std::min(h, (int)(work.bottom - work.top) - (int)S(40));
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"overcast", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
                              work.right - w - (int)S(24), work.bottom - h - (int)S(24), w, h, nullptr, nullptr, wc.hInstance, nullptr);
-    // the taskbar button and Alt+Tab ask the window first: give it the icon outright, not only through its class
-    SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)AppIcon(GetSystemMetrics(SM_CXICON)));
-    SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)AppIcon(GetSystemMetrics(SM_CXSMICON)));
+    SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)g_iconBig);
+    SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)g_iconSm);
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
-    COLORREF cap = RGB(13, 14, 17);
+    COLORREF cap = RGB(10, 13, 24);
+    COLORREF brd = RGB(88, 101, 255);
     DwmSetWindowAttribute(g_hwnd, DWMWA_CAPTION_COLOR, &cap, sizeof cap);
-    DwmSetWindowAttribute(g_hwnd, DWMWA_BORDER_COLOR, &cap, sizeof cap);
+    DwmSetWindowAttribute(g_hwnd, DWMWA_BORDER_COLOR, &brd, sizeof brd);
 
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -1838,20 +2613,25 @@ bool FlyoutVisible() { return g_flyVisible; }
 namespace { void Frame(Settings& s, bool& changed, float fps, bool& paused); }
 
 void Render(Settings& s, bool& changed, float fps, bool& paused) {
+    appfeat::CaptureHotkeys(false);                       // a hotkey row that is listening switches it on again below
+    if (!g_visible) g_hkArmed = -1;
     if (g_flyVisible && g_flyCtx) {
         ImGuiContext* prev = ImGui::GetCurrentContext();
+        ImFont *ot = g_fText, *om = g_fMono, *oh = g_fTitle;
+        g_fText = g_flyText; g_fMono = g_flyMono; g_fTitle = g_flyTitle;
         ImGui::SetCurrentContext(g_flyCtx);
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
         FlyFrame(s, changed, paused, g_gpu.device.Get());
         ImGui::Render();
-        float clear[4] = {13 / 255.f, 14 / 255.f, 17 / 255.f, 1};
+        float clear[4] = {10 / 255.f, 13 / 255.f, 24 / 255.f, 1};
         g_gpu.ctx->OMSetRenderTargets(1, g_flyRtv.GetAddressOf(), nullptr);
         g_gpu.ctx->ClearRenderTargetView(g_flyRtv.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         g_flySwap->Present(0, 0);
         ImGui::SetCurrentContext(prev);
+        g_fText = ot; g_fMono = om; g_fTitle = oh;
         if (g_flyOpenSettings) { g_flyOpenSettings = false; FlyHide(); Show(); }
     }
     if (!g_visible || !g_hwnd || IsIconic(g_hwnd)) return;
@@ -1866,7 +2646,7 @@ void Render(Settings& s, bool& changed, float fps, bool& paused) {
     ImGui::NewFrame();
     Frame(s, changed, fps, paused);
     ImGui::Render();
-    float clear[4] = {13 / 255.f, 14 / 255.f, 17 / 255.f, 1};
+    float clear[4] = {10 / 255.f, 13 / 255.f, 24 / 255.f, 1};
     g_gpu.ctx->OMSetRenderTargets(1, g_rtv.GetAddressOf(), nullptr);
     g_gpu.ctx->ClearRenderTargetView(g_rtv.Get(), clear);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
@@ -1894,13 +2674,19 @@ void Frame(Settings& s, bool& changed, float fps, bool& paused) {
     }
     g_searching = !g_words.empty();
     // remember which preset the weather was last set from, so an edited one can say so and offer the way back
-    if (s.userPreset.empty() && s.preset >= 0) { g_basedKind = 0; g_basedIdx = s.preset; }
+    if (s.userPreset.empty() && s.preset >= 0 && s.preset < kPresetCount) { g_basedKind = 0; g_basedIdx = s.preset; }
     else if (!s.userPreset.empty()) { g_basedKind = 1; g_basedUser = s.userPreset; }
 
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
     ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                                         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus);
+    // Atmospheric midnight-storm gradient backdrop matching res/overcast.png
+    {
+        ImDrawList* bg = ImGui::GetWindowDrawList();
+        ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+        bg->AddRectFilledMultiColor(wp, ImVec2(wp.x + ws.x, wp.y + ws.y), kBg, kBg, kBgBot, kBgBot);
+    }
     if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_F)) g_focusSearch = true;
     if (!g_searching && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageDown)) { s.uiPage = (s.uiPage + 1) % kPages; changed = true; }
     if (!g_searching && ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_PageUp)) { s.uiPage = (s.uiPage + kPages - 1) % kPages; changed = true; }
@@ -1908,17 +2694,15 @@ void Frame(Settings& s, bool& changed, float fps, bool& paused) {
     Header(fps, paused);
     const float foot = S(26);
     const ImGuiWindowFlags quiet = ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
-    ImGui::BeginChild("##side", ImVec2(S(160), -foot), 0, quiet);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(8), S(3)));
+    ImGui::BeginChild("##side", ImVec2(S(184), -foot), 0, quiet);
     Sidebar(s, changed);
-    ImGui::PopStyleVar();
     ImGui::EndChild();
     ImGui::SameLine(0, S(14));
     ImGui::BeginChild("##page", ImVec2(0, -foot), 0, quiet);
     const int page = s.uiPage;
     g_advOn = (s.uiAdv >> page) & 1;
     g_resetAll = false;
-    if (page == 0 && !g_searching) OverviewHeader(s); else PageHeader(s, page, changed);
+    if (page == 0 && !g_searching) OverviewHeader(s, changed); else PageHeader(s, page, changed);
     ImGui::BeginChild("##body", ImVec2(0, 0), 0, ImGuiWindowFlags_NoBackground);
     // content sits in a column a little narrower than the child, so the scrollbar never covers a value
     ImGui::BeginChild("##col", ImVec2(ImGui::GetContentRegionAvail().x - S(14), 0), ImGuiChildFlags_AutoResizeY, quiet);
@@ -1928,6 +2712,9 @@ void Frame(Settings& s, bool& changed, float fps, bool& paused) {
     g_secTitle = nullptr; g_secShown = false; g_pageShown = nullptr; g_inAdv = false;
     if (g_searching) {
         g_advOn = true;
+        // Include Viewability (clarity) from Overview in search results
+        g_pageName = kPageNames[0]; g_secTitle = "OVERVIEW"; g_secShown = false; g_inAdv = false;
+        if (Slider("viewability", &s.clarity, 0, 1, U_PCT, "How much the weather may get in the way. Clarity and readability.")) { changed = true; g_handEdit = true; }
         for (int p = 1; p < kPages; p++) {
             g_pageName = kPageNames[p]; g_secTitle = nullptr; g_secShown = false; g_inAdv = false;
             kPageFns[p](s, changed, weather);
@@ -1974,7 +2761,6 @@ void Frame(Settings& s, bool& changed, float fps, bool& paused) {
 }
 
 void Shutdown() {
-    if (!ImGui::GetCurrentContext()) return;
     if (g_flyCtx) {
         ImGuiContext* main = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(g_flyCtx);
@@ -1982,11 +2768,24 @@ void Shutdown() {
         ImGui_ImplWin32_Shutdown();
         ImGui::DestroyContext(g_flyCtx);
         g_flyCtx = nullptr;
+        g_flyText = g_flyMono = g_flyTitle = nullptr;
         ImGui::SetCurrentContext(main);
     }
-    ImGui_ImplDX11_Shutdown();
-    ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
+    if (ImGui::GetCurrentContext()) {
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+    }
+    g_cover.Reset(); g_coverArt = 0; g_coverTrack = 0;
+    g_logoSrv.Reset(); g_logoScale = 0;
+    g_flyRtv.Reset(); g_flySwap.Reset();
+    g_rtv.Reset(); g_swap.Reset();
+    if (g_fly) { DestroyWindow(g_fly); g_fly = nullptr; }
+    if (g_hwnd) { DestroyWindow(g_hwnd); g_hwnd = nullptr; }
+    if (g_iconBig) { DestroyIcon(g_iconBig); g_iconBig = nullptr; }
+    if (g_iconSm) { DestroyIcon(g_iconSm); g_iconSm = nullptr; }
+    g_uiDevice = nullptr;
+    g_visible = false; g_flyVisible = false;
 }
 
 
@@ -2106,7 +2905,7 @@ int RunSnapshot(int argc, wchar_t** argv) {
         bool changed = false;
         if (fly) FlyFrame(s, changed, paused, dev.Get()); else Frame(s, changed, 144.0f, paused);
         ImGui::Render();
-        float clear[4] = {13 / 255.f, 14 / 255.f, 17 / 255.f, 1};
+        float clear[4] = {10 / 255.f, 13 / 255.f, 24 / 255.f, 1};
         ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
         ctx->ClearRenderTargetView(rtv.Get(), clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());

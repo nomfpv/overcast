@@ -66,8 +66,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 Filename: "{app}\overcast.exe"; Description: "Start overcast now"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; stop only the copy installed here, never another overcast (a portable or development copy) that is running
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -Command ""Get-Process overcast -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq '{app}\overcast.exe' }} | Stop-Process -Force"""; Flags: runhidden; RunOnceId: "StopOvercast"
+; stop only the copy installed here gracefully first (so the tray icon clears), then force-stop if still alive
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -Command ""$p = Get-Process overcast -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq '{app}\overcast.exe' }}; if ($p) {{ $p | ForEach-Object {{ $_.CloseMainWindow() | Out-Null }}; Start-Sleep -Milliseconds 900; $p | Where-Object {{ !$_.HasExited }} | Stop-Process -Force }}"""; Flags: runhidden; RunOnceId: "StopOvercast"
 
 [Code]
 // On uninstall: always take the "start with Windows" entry away (it may have been switched on in the app), and offer

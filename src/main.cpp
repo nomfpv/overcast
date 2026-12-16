@@ -12,6 +12,9 @@
 #include "sync.h"
 #include "beat.h"
 #include "lyric_sfx.h"
+#include "snowman.h"
+#include "appfeat.h"
+#include "live_weather.h"
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <cstdarg>
@@ -19,12 +22,16 @@
 #include <filesystem>
 #include <shlobj.h>
 #include <wtsapi32.h>
+#include <timeapi.h>
+#include <mutex>
+#pragma comment(lib, "winmm.lib")
 
 bool SaveSnapshot(Overlay& o, const std::wstring& path);
 extern bool g_snapshotMode;
 
 // ---------------------------------------------------------------- utilities
 
+static std::mutex g_logMu;
 static FILE* g_log = nullptr;
 void LogLine(const char* fmt, ...) {
     char buf[1024];
@@ -34,6 +41,7 @@ void LogLine(const char* fmt, ...) {
     va_end(ap);
     OutputDebugStringA(buf);
     OutputDebugStringA("\n");
+    std::lock_guard<std::mutex> lk(g_logMu);
     if (!g_log) {
         // OVERCAST_LOG=<path> sends the log elsewhere, so several test runs can go on side by side
         wchar_t alt[MAX_PATH];
@@ -53,7 +61,8 @@ void LogLine(const char* fmt, ...) {
 
 double NowSeconds() {
     static LARGE_INTEGER freq{}, start{};
-    if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start); }
+    static std::once_flag once;
+    std::call_once(once, [] { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start); });
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     return double(t.QuadPart - start.QuadPart) / double(freq.QuadPart);
@@ -67,13 +76,17 @@ std::wstring ExeDir() {
 
 std::wstring AppDataDir() {
     static std::wstring dir;
-    if (dir.empty()) {
+    static std::once_flag once;
+    std::call_once(once, [] {
         PWSTR p = nullptr;
-        SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p);
-        dir = std::wstring(p) + L"\\overcast";
-        CoTaskMemFree(p);
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p)) && p) {
+            dir = std::wstring(p) + L"\\overcast";
+            CoTaskMemFree(p);
+        } else {
+            dir = ExeDir();
+        }
         CreateDirectoryW(dir.c_str(), nullptr);
-    }
+    });
     return dir;
 }
 
@@ -97,13 +110,13 @@ std::wstring Widen(const std::string& s) {
 
 namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
-constexpr int kHotkeyPause = 1;
 constexpr UINT_PTR kModalTimer = 7;
 void RunFrame();
-enum { ID_SETTINGS = 100, ID_PAUSE, ID_QUIT, ID_RESYNC, ID_LYRICS, ID_PRESET0 = 200, ID_USER0 = 300, ID_VIEW0 = 400 };
-std::vector<std::string> g_trayUser;   // saved presets as listed in the open tray menu
+void DoAction(int action);
+enum { ID_SETTINGS = 100, ID_PAUSE, ID_QUIT, ID_RESYNC, ID_LYRICS };
 
 Settings g_settings;
+Settings g_run;                    // what the weather runs on this frame: g_settings with the battery saver and focus timer laid over it
 std::vector<std::unique_ptr<Overlay>> g_overlays;
 WindowTracker g_tracker;
 bool g_paused = false, g_running = true, g_rebuild = false;
@@ -126,7 +139,9 @@ void ShowTrayMenu() {
     bool song = np.valid && !np.title.empty();
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g_paused ? MF_CHECKED : 0), ID_PAUSE, L"Pause weather\tCtrl+Alt+W");
+    std::wstring pauseLabel = L"Pause weather";
+    if (g_settings.af.hotkeys && g_settings.af.hotkey[appfeat::kTogglePause]) pauseLabel += L"\t" + Widen(appfeat::HotkeyText(g_settings.af.hotkey[appfeat::kTogglePause]));
+    AppendMenuW(m, MF_STRING | (g_paused ? MF_CHECKED : 0), ID_PAUSE, pauseLabel.c_str());
     AppendMenuW(m, MF_STRING | (g_settings.ly.enabled ? MF_CHECKED : 0), ID_LYRICS, L"Show lyrics");
     AppendMenuW(m, MF_STRING | (song && g_settings.ly.enabled ? 0 : MF_GRAYED), ID_RESYNC, L"Re-sync lyrics");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -155,18 +170,21 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (id == ID_QUIT) g_running = false;
         else if (id == ID_RESYNC) sync::Resync();
         else if (id == ID_LYRICS) { g_settings.ly.enabled = !g_settings.ly.enabled; g_settings.Save(); }
-        else if (id >= ID_PRESET0 && id < ID_PRESET0 + kPresetCount) { g_settings.ApplyPreset(id - ID_PRESET0); g_settings.Save(); }
-        else if (id >= ID_USER0 && id < ID_USER0 + (int)g_trayUser.size()) { g_settings.ApplyUserPreset(g_trayUser[id - ID_USER0]); g_settings.Save(); }
-        else if (id >= ID_VIEW0 && id < ID_VIEW0 + 5) { g_settings.clarity = (id - ID_VIEW0) / 4.0f; g_settings.Save(); }
         return 0;
     }
+    case WM_QUERYENDSESSION:
+        return TRUE;
+    case WM_ENDSESSION:
+        if (w) { g_settings.Save(); g_running = false; }
+        return 0;
     case WM_CLOSE:
+        g_running = false;
         return 0;
     case WM_TIMER:
         if (w == kModalTimer) RunFrame();
         return 0;
     case WM_HOTKEY:
-        if (w == kHotkeyPause) g_paused = !g_paused;
+        if (w >= appfeat::kHotkeyBaseId && w < appfeat::kHotkeyBaseId + appfeat::kActionCount) DoAction((int)w - appfeat::kHotkeyBaseId);
         return 0;
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:
@@ -213,6 +231,42 @@ double g_last = 0, g_saveAt = 0, g_fpsAcc = 0;
 int g_fpsFrames = 0;
 float g_fps = 0;
 bool g_inFrame = false;
+bool g_clipRequested = false;
+
+std::wstring NextClipPath() {
+    std::wstring dir;
+    if (PWSTR pic = nullptr; SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pic)) && pic) {
+        dir = std::wstring(pic) + L"\\overcast";
+        CoTaskMemFree(pic);
+    } else {
+        dir = AppDataDir() + L"\\snapshots";
+    }
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t fn[64];
+    swprintf_s(fn, L"\\overcast_%04d%02d%02d_%02d%02d%02d.png", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return dir + fn;
+}
+
+// a global hotkey was pressed
+void DoAction(int action) {
+    using namespace appfeat;
+    switch (action) {
+    case kNextPreset:
+    case kPrevPreset: {
+        int cur = g_settings.preset;
+        if (cur < 0) cur = action == kNextPreset ? -1 : 0;
+        g_settings.ApplyPreset((cur + (action == kNextPreset ? 1 : kPresetCount - 1)) % kPresetCount);
+        g_saveAt = NowSeconds() + 1.0;
+        LOG("hotkey: preset %d (%s)", g_settings.preset, kPresetNames[g_settings.preset]);
+        break;
+    }
+    case kClearGlass: g_sky.clearSerial++; break;
+    case kToggleLyrics: g_settings.ly.enabled = !g_settings.ly.enabled; g_saveAt = NowSeconds() + 1.0; break;
+    case kTogglePause: g_paused = !g_paused; break;
+    case kSaveClip: g_clipRequested = true; break;
+    }
+}
 
 void BuildOverlays();
 
@@ -259,10 +313,22 @@ void RunFrame() {
     for (double& c : g_prof.cur) c = 0;
     auto lap = [&](int slot) { double t = NowSeconds(); double ms = (t - t0) * 1000; g_prof.acc[slot] += ms; g_prof.cur[slot] += ms; t0 = t; };
     g_gpu.CheckShaderReload();
-    if (!g_snapshotMode && ui::TakeHandEdit()) g_sky.eff.EaseWeather(g_settings, 1000.0f);   // a slider applies at once
-    g_sky.Update(g_settings, dt, (int)g_overlays.size());
+    bool appPaused = false;
+    if (!g_snapshotMode) {
+        appfeat::SyncHotkeys(g_settings);
+        int sp = appfeat::ScheduleTick(g_settings);
+        if (sp >= 0) { g_settings.ApplyPreset(sp); g_saveAt = now + 1.0; }
+        appfeat::Effective(g_settings, g_run, g_tracker.foregroundExe, &appPaused);
+        liveweather::Apply(g_settings, g_run);
+        appfeat::SetRecentApps(g_tracker.recentExes, g_tracker.foregroundExe);
+    } else g_run = g_settings;
+    if (!g_snapshotMode && ui::TakeHandEdit()) g_sky.eff.EaseWeather(g_run, 1000.0f);   // a slider applies at once
+    g_sky.Update(g_run, dt, (int)g_overlays.size());
+    // Keep album-art / song-look colour tinting alive even when kinetic lyrics are turned off
+    if (!g_settings.ly.enabled && g_settings.musicWeather > 0.01f && g_settings.mwLook > 0.01f)
+        kinetic::UpdateLookOnly(now, (float)dt, g_run.ly);
     lap(0);
-    g_tracker.Update(dt);
+    g_tracker.Update(dt, g_run.iconSnow && (g_run.snow > 0.01f || g_sky.snowWet > 0.01f));
     lap(1);
     POINT cursor;
     GetCursorPos(&cursor);
@@ -272,19 +338,34 @@ void RunFrame() {
         nextWhiteCheck = now + 2.0;
         for (auto& o : g_overlays) {
             if (o->capture.fixedImage) continue;
-            float pw = QueryPaperWhite(o->monitor);
-            if (std::abs(pw - o->paperWhite) > 0.005f) { LOG("overlay %d: paper white %.2f -> %.2f", o->index, o->paperWhite, pw); o->paperWhite = pw; }
+            bool hdr = false;
+            float pw = QueryPaperWhite(o->monitor, &hdr);
+            if (std::abs(pw - o->paperWhite) > 0.005f || hdr != o->hdrActive) {
+                LOG("overlay %d: paper white %.2f -> %.2f, HDR %s", o->index, o->paperWhite, pw, hdr ? "on" : "off");
+                o->paperWhite = pw; o->hdrActive = hdr;
+            }
         }
     }
     const bool sysPaused = SystemPaused();
+    const bool fsAll = g_settings.pauseFullscreen && g_tracker.foregroundFullscreen;
+    const bool pauseAll = g_paused || sysPaused || fsAll || appPaused;
+    snowman::Update(dt, g_run, g_tracker, g_overlays, cursor, pauseAll);
+    bool devLost = false;
+    int nMon = (int)g_overlays.size();
     for (auto& o : g_overlays) {
-        bool fs = g_settings.pauseFullscreen && g_tracker.foregroundFullscreen && g_tracker.foregroundMonitor == o->monitor;
-        o->Render(g_tracker, dt, cursor, g_paused || fs || sysPaused, g_settings);
+        bool fs = fsAll && g_tracker.foregroundMonitor == o->monitor;
+        o->Render(g_tracker, dt, cursor, g_paused || fs || sysPaused || appPaused, g_run, nMon);
+        if (o->deviceLost) devLost = true;
     }
+    if (g_clipRequested && !g_overlays.empty()) {
+        g_clipRequested = false;
+        SaveSnapshot(*g_overlays[0], NextClipPath());
+    }
+    g_tracker.ClearSheds();
     lap(2);
-    lyricsfx::Update(g_settings, g_sky.eff, dt, g_paused || sysPaused);   // right after the lyrics drew this frame
+    lyricsfx::Update(g_run, g_sky.eff, dt, pauseAll);   // right after the lyrics drew this frame
     if (!g_snapshotMode) {
-        audio::Update(g_settings, g_sky.eff, dt, g_paused || sysPaused);
+        audio::Update(g_run, g_sky.eff, dt, pauseAll);
         lap(8);
         bool changed = false;
         ui::Render(g_settings, changed, g_fps, g_paused);
@@ -293,19 +374,38 @@ void RunFrame() {
         lap(7);
     }
     HRESULT removed = g_gpu.device->GetDeviceRemovedReason();
-    if (FAILED(removed)) { LOG("GPU device removed: 0x%08X", (unsigned)removed); g_running = false; }
+    if (FAILED(removed) || devLost) {
+        LOG("GPU device removed/reset: 0x%08X — attempting recovery", (unsigned)removed);
+        g_paceOutput.Reset();
+        for (auto& o : g_overlays) o->Destroy();
+        g_overlays.clear();
+        if (!g_snapshotMode) ui::Shutdown();
+        kinetic::Shutdown();
+        g_text.Shutdown();
+        g_gpu.Shutdown();
+        Sleep(250);
+        if (g_gpu.Init()) {
+            g_text.Init();
+            if (!g_snapshotMode) { ui::Init(); ui::SetModalTick([] { RunFrame(); }); }
+            BuildOverlays();
+            LOG("GPU device recovered");
+        } else {
+            LOG("GPU device recovery failed, exiting");
+            g_running = false;
+        }
+    }
     double busy = (NowSeconds() - now) * 1000;
     g_prof.busy += busy; g_prof.frames++;
     if (busy > g_prof.worst && g_prof.frames > 1) { g_prof.worst = busy; for (int k = 0; k < Prof::N; k++) g_prof.worstParts[k] = g_prof.cur[k]; }
     if (!g_snapshotMode) {
         if (sysPaused) Sleep(50);   // nothing on screen: tick slowly (vblank waits return at once with the displays off)
-        else WaitForNextRefresh(now);
+        else if (g_run.fpsCap > 0) {
+            double budget = 1.0 / g_run.fpsCap - (NowSeconds() - now);
+            if (budget > 0.002) Sleep((DWORD)(budget * 1000.0) - 1);
+            while (NowSeconds() - now < 1.0 / g_run.fpsCap) YieldProcessor();
+        } else WaitForNextRefresh(now);
     }
     lap(9);
-    if (g_settings.fpsCap > 0) {
-        double budget = 1.0 / g_settings.fpsCap - (NowSeconds() - now);
-        if (budget > 0.002) Sleep((DWORD)(budget * 1000) - 1);
-    }
     if (now - g_prof.since > 10 && g_prof.frames > 0) {
         char line[512]; int n = snprintf(line, sizeof line, "frame: %.0f fps, cpu busy avg %.2f worst %.2f ms |", g_fps, g_prof.busy / g_prof.frames, g_prof.worst);
         for (int k = 0; k < Prof::N; k++) n += snprintf(line + n, sizeof line - n, " %s %.2f", g_prof.names[k], g_prof.acc[k] / g_prof.frames);
@@ -456,7 +556,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         for (auto& L : ly.lines) {
             std::string w;
             for (auto& x : L.words) { char b[32]; snprintf(b, sizeof b, " %.2f%s", x.t, x.timed ? "" : "~"); w += Narrow(x.text) + b + " |"; }
-            LOG("%7.2f %-6s%s%s %s", L.t, L.inst ? "BREAK" : secName[(int)L.sec.type], L.chorus ? "*" : " ", Narrow(L.adlib.empty() ? L"" : L"(" + L.adlib + L")").c_str(), w.c_str());
+            LOG("%7.2f %-6s%s%s %s%s", L.t, L.inst ? "BREAK" : secName[(int)L.sec.type], L.chorus ? "*" : " ", Narrow(L.adlib.empty() ? L"" : L"(" + L.adlib + L")").c_str(), w.c_str(), L.trans.empty() ? "" : (" [tr: " + Narrow(L.trans) + "]").c_str());
         }
         return 0;
     }
@@ -497,6 +597,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     g_msgWnd = CreateWindowExW(0, wc.lpszClassName, L"overcast", 0, 0, 0, 0, 0, nullptr, nullptr, wc.hInstance, nullptr);
 
     if (!g_snapshotMode) {
+        timeBeginPeriod(1);
         ui::Init();
         ui::SetModalTick([] { RunFrame(); });   // dragging or resizing the settings window must not freeze the weather
         g_tray.cbSize = sizeof g_tray;
@@ -511,12 +612,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         ChangeWindowMessageFilterEx(g_msgWnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
         WTSRegisterSessionNotification(g_msgWnd, NOTIFY_FOR_THIS_SESSION);
         g_displayNotify = RegisterPowerSettingNotification(g_msgWnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
-        RegisterHotKey(g_msgWnd, kHotkeyPause, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'W');
+        appfeat::Init(g_msgWnd);
+        appfeat::SyncHotkeys(g_settings);
+        liveweather::Start();
         audio::Init();
         g_sky.onStrike = [](const Strike& s) { audio::Thunder(s); };
         if (firstRun || showSettings) ui::Show();
     }
     BuildOverlays();
+    snowman::Start();
 
     g_last = NowSeconds();
     double nextSnap = snapSeconds;
@@ -547,15 +651,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!g_snapshotMode) {
         g_settings.Save();
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        appfeat::Shutdown();
+        liveweather::Stop();
         WTSUnRegisterSessionNotification(g_msgWnd);
         if (g_displayNotify) UnregisterPowerSettingNotification(g_displayNotify);
         audio::Shutdown();
         ui::Shutdown();
+        timeEndPeriod(1);
     }
     if (!sfxRender.empty()) lyricsfx::RecordFinish(sfxRender);
+    snowman::Stop();
+    g_paceOutput.Reset();
     for (auto& o : g_overlays) o->Destroy();
+    g_overlays.clear();
     media::Stop();
+    lyrics::Stop();
     analyzer::Stop();
+    kinetic::Shutdown();
+    g_text.Shutdown();
+    g_gpu.Shutdown();
+    if (g_msgWnd) DestroyWindow(g_msgWnd);
+    if (argv) LocalFree(argv);
     if (mutex) CloseHandle(mutex);
+    CoUninitialize();
     return 0;
 }

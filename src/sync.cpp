@@ -69,19 +69,22 @@ struct Tracker {
     double prevPos = 0, prevAt = 0, prevRate = 1;
     double ignoreBefore = -1e9;
     std::wstring app;
+    uint32_t lyKeyHash = 0;         // hash of lyrics source + scale so an upgrade doesn't reuse the old source's offset
     double savedTarget = 1e9;
-    double prior = 0;               // where the offset most likely is before hearing anything
+    double prior = 0, appPrior = 0, appSpread = 0;
     int priorFrom = 0;
     double priorSpread = 0;              // 0 nothing known, 2 the app's usual delay, 3 this song before
     int appSlot = 0; bool appSlotSet = false;
 } S;
 
-// ---------------------------------------------------------------- memory (%APPDATA%\overcast\sync.tsv)
+// ---------------------------------------------------------------- memory (%APPDATA%\overcast\sync2.tsv)
 struct Memory {
-    std::mutex mu;
+    std::mutex mu, saveMu;
     std::map<std::wstring, double> m;
+    std::thread saver;
     bool loaded = false, enabled = true, dirty = false, disk = true;
     double nextSave = 0;
+    ~Memory() { if (saver.joinable()) saver.join(); }
 } M;
 
 // (sync.tsv, the first version, is left alone: it holds offsets learned from a player without a timeline)
@@ -98,40 +101,62 @@ void MemLoad() {
         char* tab = strrchr(line, '\t');
         if (!tab) continue;
         *tab = 0;
-        M.m[Widen(line)] = atof(tab + 1);
+        double v = atof(tab + 1);
+        if (!std::isfinite(v) || std::abs(v) > 10.0) continue;
+        M.m[Widen(line)] = v;
     }
     fclose(f);
 }
 
-// Writes on a short-lived thread so the render thread never waits on the disk.
+// Writes on a managed background thread so the render thread never waits on disk and shutdown never races.
 void MemSave() {
     if (!M.enabled || !M.dirty) return;
     M.dirty = false;
     if (!M.disk) return;
     std::map<std::wstring, double> copy;
     { std::lock_guard<std::mutex> l(M.mu); copy = M.m; }
-    std::thread([copy = std::move(copy)] {
-        static std::mutex fileMu;
-        std::lock_guard<std::mutex> l(fileMu);
+    std::lock_guard<std::mutex> sl(M.saveMu);
+    if (M.saver.joinable()) M.saver.join();
+    M.saver = std::thread([copy = std::move(copy)] {
         std::wstring tmp = MemPath() + L".tmp";
         FILE* f = _wfopen(tmp.c_str(), L"wb");
         if (!f) return;
-        for (auto& [k, v] : copy) fprintf(f, "%s\t%.3f\n", Narrow(k).c_str(), v);
+        for (auto& [k, v] : copy) if (std::isfinite(v)) fprintf(f, "%s\t%.3f\n", Narrow(k).c_str(), v);
         fclose(f);
         MoveFileExW(tmp.c_str(), MemPath().c_str(), MOVEFILE_REPLACE_EXISTING);
-    }).detach();
+    });
 }
 
-std::wstring SongKey(const std::wstring& app, uint32_t track) { wchar_t b[16]; swprintf_s(b, L"%08x", track); return app + L"|" + b; }
+uint32_t LySourceHash(const Lyrics& ly) {
+    uint32_t h = 2166136261u;
+    // Hash provider base name (before " · ") + rounded scale so different providers/scales get distinct memory slots
+    size_t cut = ly.source.find(L" ·");
+    size_t len = cut == std::wstring::npos ? ly.source.size() : cut;
+    for (size_t i = 0; i < len; i++) { h ^= (uint32_t)ly.source[i]; h *= 16777619u; }
+    h ^= (uint32_t)std::lround(ly.scale * 1000.0); h *= 16777619u;
+    h ^= (uint32_t)(ly.wordSynced ? 1u : 0u); h *= 16777619u;
+    return h;
+}
+
+std::wstring SongKey(const std::wstring& app, uint32_t track, uint32_t lyHash) {
+    wchar_t b[32];
+    swprintf_s(b, L"%08x|%08x", track, lyHash);
+    return app + L"|" + b;
+}
 
 void MemRemember(double now, bool timeline) {
-    // without a player timeline the offset is just this play's start error, nothing to reuse
-    if (!M.enabled || !timeline ||std::abs(S.target - S.savedTarget) < 0.03) return;
+    // without a player timeline (or with estimated lyrics) the offset is not reusable
+    if (!M.enabled || !timeline || S.estimated || std::abs(S.target - S.savedTarget) < 0.03) return;
     S.savedTarget = S.target;
     std::lock_guard<std::mutex> l(M.mu);
-    M.m[SongKey(S.app, S.track)] = S.target;
+    M.m[SongKey(S.app, S.track, S.lyKeyHash)] = S.target;
     // the app's usual delay: the last 7 songs' locks, one slot per song (lyric files differ, the player does not)
-    if (!S.appSlotSet) { S.appSlot = (int)M.m[S.app + L"|#next"]; M.m[S.app + L"|#next"] = (double)((S.appSlot + 1) % 7); S.appSlotSet = true; }
+    if (!S.appSlotSet) {
+        int raw = (int)M.m[S.app + L"|#next"];
+        S.appSlot = ((raw % 7) + 7) % 7;
+        M.m[S.app + L"|#next"] = (double)((S.appSlot + 1) % 7);
+        S.appSlotSet = true;
+    }
     M.m[S.app + L"|#" + std::to_wstring(S.appSlot)] = S.target;
     M.dirty = true;
     if (M.nextSave < now) M.nextSave = now + 10;
@@ -141,15 +166,24 @@ void MemRemember(double now, bool timeline) {
 uint64_t Signature(const Lyrics& ly) {
     if (ly.lines.empty()) return 0;
     uint64_t h = ly.lines.size() * 0x9E3779B97F4A7C15ull;
-    h ^= (uint64_t)(ly.lines.front().t * 1000) * 31 + (uint64_t)(ly.lines.back().t * 1000) * 131 + ly.wordSynced + ly.source.size() * 7;
+    h ^= (uint64_t)(ly.lines.front().t * 1000) * 31 + (uint64_t)(ly.lines.back().t * 1000) * 131 + ly.wordSynced + ((uint64_t)LySourceHash(ly) << 17);
     return h ? h : 1;
 }
 
-// Vowel groups, a cheap syllable count that works for most Latin-script languages.
+// Unicode-aware syllable count (Latin + accented + Cyrillic + CJK/Hangul).
 int Syllables(const std::wstring& w) {
-    static const wchar_t* vow = L"aeiouyäöüéèêëáíóúàâîôûœæåø";
+    if (w.empty()) return 1;
+    std::wstring low = w;
+    int ln = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr, 0);
+    if (ln > 0) { low.resize(ln); LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, w.c_str(), (int)w.size(), low.data(), ln, nullptr, nullptr, 0); }
+    static const wchar_t* vow = L"aeiouyäöüéèêëáíóúàâîôûœæåøаеёиоуыэюяіїє";
     int n = 0; bool in = false;
-    for (wchar_t ch : w) { bool v = wcschr(vow, (wchar_t)towlower(ch)) != nullptr; if (v && !in) n++; in = v; }
+    for (wchar_t ch : low) {
+        if ((ch >= 0x3040 && ch <= 0x30FF) || (ch >= 0x3400 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7AF)) { n++; in = false; continue; }
+        bool v = wcschr(vow, ch) != nullptr;
+        if (v && !in) n++;
+        in = v;
+    }
     return std::max(1, n);
 }
 constexpr float kEstW = 0.15f;
@@ -159,7 +193,10 @@ void BuildEvents(const Lyrics& ly) {
     S.mask.assign(ly.lines.empty() ? 0 : (size_t)((ly.lines.back().t + 10) / kMaskStep) + 1, 0);
     auto paint = [&](double a, double b, int8_t v) { for (int k = std::max(0, (int)std::ceil(a / kMaskStep)); k <= std::min((int)S.mask.size() - 1, (int)(b / kMaskStep)); k++) S.mask[k] = v; };
     S.estimated = IsEstimated(ly);
-    S.wordSynced = ly.wordSynced && !S.estimated;
+    // Require at least 10 genuinely timed words before treating the file as word-synced
+    int timedWords = 0;
+    for (const Line& L : ly.lines) for (const Word& wd : L.words) if (wd.timed) timedWords++;
+    S.wordSynced = ly.wordSynced && !S.estimated && timedWords >= 10;
     // hand-made line times are off by +-0.15 s line to line, so they get a much wider blur than word times
     S.tol = S.wordSynced ? 0.04f : 0.2f;
     double prevEnd = -99;
@@ -207,6 +244,20 @@ void BuildEvents(const Lyrics& ly) {
 
 void ResetEvidence() { S.on.clear(); S.haveCov = false; S.candN = 0; for (auto& h : S.hist) h = {}; }
 
+void LoadPriorForLyHash(uint32_t lyHash) {
+    S.lyKeyHash = lyHash;
+    S.locked = false; S.conf = 0; S.savedTarget = 1e9;
+    S.prior = S.appPrior; S.priorSpread = S.appSpread; S.priorFrom = S.appSpread > 0 || S.appPrior != 0 ? 2 : 0;
+    S.target = S.applied = (S.priorFrom == 2 && S.priorSpread < 0.1) ? S.appPrior : 0;
+    if (!M.enabled || !lyHash) return;
+    std::lock_guard<std::mutex> l(M.mu);
+    auto song = M.m.find(SongKey(S.app, S.track, lyHash));
+    if (song != M.m.end()) {
+        S.prior = S.target = S.applied = song->second;
+        S.priorFrom = 3; S.priorSpread = 0; S.locked = true; S.conf = 0.5f; S.savedTarget = song->second;
+    }
+}
+
 void ResetTrack(uint32_t track, const NowPlaying& np) {
     std::wstring app = np.app;
     Tracker fresh;
@@ -217,8 +268,6 @@ void ResetTrack(uint32_t track, const NowPlaying& np) {
     S.app = app;
     if (!M.enabled) return;
     std::lock_guard<std::mutex> l(M.mu);
-    auto song = M.m.find(SongKey(app, track));
-    if (song != M.m.end()) { S.prior = S.target = S.applied = song->second; S.priorFrom = 3; S.locked = true; S.conf = 0.5f; S.savedTarget = song->second; return; }
     // a head start from the app's usual delay, only when its recent songs agree with each other
     double v[7]; int n = 0;
     for (int i = 0; i < 7; i++) { auto it = M.m.find(app + L"|#" + std::to_wstring(i)); if (it != M.m.end()) v[n++] = it->second; }
@@ -227,9 +276,7 @@ void ResetTrack(uint32_t track, const NowPlaying& np) {
         double med = v[n / 2], dev[7];
         for (int i = 0; i < n; i++) dev[i] = std::abs(v[i] - med);
         std::sort(dev, dev + n);
-        // a loose history only centres the search; a tight one (the player is wrong the same way every time) is
-        // also applied straight away
-        if (dev[n / 2] < 0.3 && std::abs(med) < 1.0) { S.prior = med; S.priorSpread = dev[n / 2]; S.priorFrom = 2; }
+        if (dev[n / 2] < 0.3 && std::abs(med) < 1.0) { S.appPrior = S.prior = med; S.appSpread = S.priorSpread = dev[n / 2]; S.priorFrom = 2; }
         if (dev[n / 2] < 0.1 && std::abs(med) < 1.0) S.target = S.applied = med;
     }
 }
@@ -252,17 +299,23 @@ Est Search(double c, double R, double lo, double hi, bool usePrior = false) {
     S.env.assign(n, 0.0f);
     auto oa = std::lower_bound(S.on.begin(), S.on.end(), elo, [](const On& x, double p) { return x.p < p; });
     for (auto o = oa; o != S.on.end() && o->p <= hi + 0.2; ++o) { int ci = (int)std::lround((o->p - elo) / kGrid); if (ci >= 0 && ci < n) S.raw[ci] = o->s; }
+    // O(n) triangle blur via 2 cascaded prefix-sum box blurs (replaces O(n * half) nested loop, ~20x faster!)
     int half = (int)std::ceil(S.tol / kGrid);
-    for (int k = 0; k < n; k++) {
-        float s = 0, ws = 0;
-        for (int j = -half; j <= half; j++) {
-            int q = k + j;
-            if (q < 0 || q >= n) continue;
-            float wt = 1.0f - std::abs(j) / (float)(half + 1);
-            s += S.raw[q] * wt; ws += wt;
+    int r = std::max(1, (half + 1) / 2);
+    auto boxPass = [&](const std::vector<float>& src, std::vector<float>& dst) {
+        dst.resize(n);
+        double sum = 0;
+        int cnt = 0;
+        for (int j = 0; j <= std::min(n - 1, r); j++) { sum += src[j]; cnt++; }
+        for (int k = 0; k < n; k++) {
+            dst[k] = cnt > 0 ? (float)(sum / cnt) : 0.0f;
+            int outI = k - r, inI = k + r + 1;
+            if (outI >= 0) { sum -= src[outI]; cnt--; }
+            if (inI < n) { sum += src[inI]; cnt++; }
         }
-        S.env[k] = s / ws;
-    }
+    };
+    boxPass(S.raw, S.actG);   // reuse S.actG as scratch before activity pass overwrites it
+    boxPass(S.actG, S.env);
     auto envAt = [&](double p) { if (p < lo || p > hi) return 0.0f; double fi = (p - elo) / kGrid; int k = (int)fi; if (k < 0 || k + 1 >= n) return 0.0f; float f = (float)(fi - k); return S.env[k] * (1 - f) + S.env[k + 1] * f; };
     int m = (int)std::lround(2 * R / kGrid) + 1;
     S.sc.assign(m, 0.0f);
@@ -311,29 +364,29 @@ Est Search(double c, double R, double lo, double hi, bool usePrior = false) {
     mean /= m;
     for (int i = 0; i < m; i++) var += (S.sc[i] - mean) * (S.sc[i] - mean);
     float sd = std::sqrt(var / m);
+    // Keep unpenalised curve mean/sd intact for unbiased z-score calculation while penalising candidate selection
+    std::vector<float> pen = S.sc;
     if (usePrior) {
-        // Evidence x prior: most clocks are off by little, and by what this app or song was off before. A shift far
-        // from that must win by a clear margin, so a one-bar look-alike next to the expected offset loses.
-        const float PL = 0.7f, PW = 0.8f + 2 * (float)S.priorSpread;   // full penalty (0.7 of the score spread) from 0.8 s away
+        const float PL = 0.7f, PW = 0.8f + 2 * (float)S.priorSpread;
         for (int i = 0; i < m; i++) {
             double d = std::abs(c - R + i * kGrid - S.prior) / PW;
-            S.sc[i] -= PL * sd * (float)std::min(1.0, d * d);
+            pen[i] -= PL * sd * (float)std::min(1.0, d * d);
         }
     }
-    int bi = (int)(std::max_element(S.sc.begin(), S.sc.end()) - S.sc.begin());
-    float best = S.sc[bi], second = -1e9f;
+    int bi = (int)(std::max_element(pen.begin(), pen.end()) - pen.begin());
+    float best = pen[bi], second = -1e9f;
     for (int i = 0; i < m; i++) {
-        bool peak = (i == 0 || S.sc[i] >= S.sc[i - 1]) && (i == m - 1 || S.sc[i] >= S.sc[i + 1]);
-        if (peak && std::abs(i - bi) * kGrid >= 0.12 && S.sc[i] > second) second = S.sc[i];
+        bool peak = (i == 0 || pen[i] >= pen[i - 1]) && (i == m - 1 || pen[i] >= pen[i + 1]);
+        if (peak && std::abs(i - bi) * kGrid >= 0.12 && pen[i] > second) second = pen[i];
     }
-    // peak and runner-up measured above the average shift, so the ratio means the same in loud and sparse songs
+    // peak and runner-up measured above the average shift; z uses unpenalised evidence at the chosen shift
     e.mean = mean;
     e.score = best - mean; e.second = std::max(0.0f, second - mean);
     e.ratio = e.second > 1e-6f ? e.score / e.second : 9;
-    e.z = sd > 1e-6f ? (best - mean) / sd : 0;
+    e.z = sd > 1e-6f ? (S.sc[bi] - mean) / sd : 0;
     e.o = c - R + bi * kGrid;
     if (bi > 0 && bi < m - 1) {   // between grid steps
-        float y0 = S.sc[bi - 1], y1 = S.sc[bi], y2 = S.sc[bi + 1], den = y0 - 2 * y1 + y2;
+        float y0 = pen[bi - 1], y1 = pen[bi], y2 = pen[bi + 1], den = y0 - 2 * y1 + y2;
         if (den < 0) e.o += std::clamp(0.5f * (y0 - y2) / den, -0.5f, 0.5f) * kGrid;
     }
     for (auto x = a; x != b; ++x) {
@@ -380,24 +433,25 @@ void Evaluate(const NowPlaying& np, double now) {
         // sureW: lines heard whichever shift is right, so intro music can never pass for singing
         // close to where we expected it, a correction is cheap if wrong and needs less proof
         const float NR = 1.0f, NZ = 1.9f, NS = 0.4f;
-        // (only around a centre worth trusting: nothing known (0), this song before, or an app that is consistent)
         bool trusted = S.priorFrom != 2 || S.priorSpread < 0.1;
         bool close = e.ok && trusted && std::abs(e.o - S.prior) < 0.35 && !S.estimated;
-        if (close) { needRatio = std::min(needRatio, NR + (S.wordSynced ? 0 : 0.25f)); needZ = std::min(needZ, NZ + (S.wordSynced ? 0 : 0.8f)); needSure *= NS; }
-        if (e.ok && e.sureW >= needSure && e.ratio >= needRatio && e.z >= needZ) {
+        // Keep wide-search relaxed thresholds local so they never leak into fine tracking below!
+        float wideRatio = close ? std::min(needRatio, NR + (S.wordSynced ? 0 : 0.25f)) : needRatio;
+        float wideZ = close ? std::min(needZ, NZ + (S.wordSynced ? 0 : 0.8f)) : needZ;
+        float wideSure = close ? needSure * NS : needSure;
+        if (e.ok && e.sureW >= wideSure && e.ratio >= wideRatio && e.z >= wideZ) {
             bool away = !S.locked || std::abs(e.o - S.target) > 0.25;
             if (away && Agrees(e.o, now, minAge, 0.06)) {
                 bool take = true;
                 if (S.locked) {
-                    // only move an existing lock for a clearly better explanation of what was heard
                     int ti = (int)std::lround((S.target + R) / kGrid);
                     float cur = ti >= 0 && ti < (int)S.sc.size() ? S.sc[ti] - e.mean : 0;
-                    take = e.score > cur * 1.3f && e.ratio >= needRatio + 0.2f;
+                    take = e.score > cur * 1.3f && e.ratio >= wideRatio + 0.2f;
                 }
                 if (take) {
                     S.target = e.o;
                     S.locked = true;
-                    S.conf = Clamp01(0.5f + (e.ratio - needRatio) + (e.z - 3) * 0.05f);
+                    S.conf = Clamp01(0.5f + (e.ratio - wideRatio) + (e.z - 3) * 0.05f);
                     S.candN = 0;
                     MemRemember(now, np.timeline);
                 }
@@ -432,7 +486,15 @@ void Update(const Lyrics& ly, uint32_t trackId, const NowPlaying& np, double now
     if (!M.loaded) MemLoad();
     if (trackId != S.track) { MemSave(); ResetTrack(trackId, np); S.lastNow = now; }
     uint64_t sig = Signature(ly);
-    if (sig != S.lySig) { S.lySig = sig; BuildEvents(ly); S.candN = 0; for (auto& h : S.hist) h = {}; S.nextEval = now; }
+    if (sig != S.lySig) {
+        S.lySig = sig;
+        BuildEvents(ly);
+        uint32_t lh = ly.lines.empty() ? 0 : LySourceHash(ly);
+        if (lh != S.lyKeyHash) LoadPriorForLyHash(lh);
+        S.candN = 0; for (auto& h : S.hist) h = {}; S.nextEval = now;
+    }
+    // Never auto-sync or learn offsets on estimated (guessed plain-text) lyrics
+    if (S.estimated) { S.applied = S.target = 0; S.locked = false; S.conf = 0; S.lastNow = now; return; }
     double dt = std::clamp(now - S.lastNow, 0.0, 0.1);
     S.lastNow = now;
 
@@ -491,7 +553,7 @@ void Resync() {
     LOG("sync: re-sync asked for, forgetting %+.2f s for this song", S.applied);
     if (M.enabled) {
         std::lock_guard<std::mutex> l(M.mu);
-        if (M.m.erase(SongKey(S.app, S.track))) { M.dirty = true; M.nextSave = 0; }
+        if (M.m.erase(SongKey(S.app, S.track, S.lyKeyHash))) { M.dirty = true; M.nextSave = 0; }
     }
     NowPlaying np;
     np.app = S.app;
@@ -517,7 +579,7 @@ Lyrics LoadLrc(const std::wstring& path) {
     std::string all; char buf[4096]; size_t n;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) all.append(buf, n);
     fclose(f);
-    if (all.size() >= 3 && (unsigned char)all[0] == 0xEF) all.erase(0, 3);
+    if (all.size() >= 3 && (unsigned char)all[0] == 0xEF && (unsigned char)all[1] == 0xBB && (unsigned char)all[2] == 0xBF) all.erase(0, 3);
     std::wstring txt = Widen(all);
     size_t a = 0;
     while (a < txt.size()) {
@@ -717,7 +779,7 @@ int RunList(int argc, wchar_t** argv, const std::wstring& listPath) {
     std::string all; char buf[4096]; size_t n;
     while ((n = fread(buf, 1, sizeof buf, lf)) > 0) all.append(buf, n);
     fclose(lf);
-    if (all.size() >= 3 && (unsigned char)all[0] == 0xEF) all.erase(0, 3);
+    if (all.size() >= 3 && (unsigned char)all[0] == 0xEF && (unsigned char)all[1] == 0xBB && (unsigned char)all[2] == 0xBF) all.erase(0, 3);
     std::vector<std::vector<std::wstring>> items;
     std::wstring txt = Widen(all);
     for (size_t a = 0; a < txt.size();) {

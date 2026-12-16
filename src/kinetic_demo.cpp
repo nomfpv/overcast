@@ -275,12 +275,11 @@ MusicState Music() {
     double beatPos = p / kBeat;
     int beat = (int)std::floor(beatPos);
     double since = (beatPos - beat) * kBeat;
-    bool kickBeat = sp.kicks4 || (beat % 2 == 0);
-    if (sp.energy < 0.3f) kickBeat = beat % 4 == 0;
+    int step = sp.kicks4 ? 1 : (sp.energy < 0.3f ? 4 : 2);
+    bool kickBeat = (beat % step) == 0;
     float kStr = (0.45f + 0.55f * e) * (g_level == 0 ? 0.6f : 1.0f);
     m.kick = kickBeat ? kStr * (float)std::exp(-since * 9) : 0;
-    m.kicks = (int)(p / kBeat) + (int)(std::floor((g_start + g_clock) / kLength)) * 10000;
-    if (!kickBeat) m.kicks--;   // only count beats that kick
+    m.kicks = (beat / step) + 1 + (int)(std::floor((g_start + g_clock) / kLength)) * 10000;
     double hs = std::fmod(beatPos + 0.5, 1.0) * kBeat;
     m.hat = sp.hats ? 0.6f * e * (float)std::exp(-hs * 14) : 0;
     m.hats = (int)(beatPos + 0.5) + (int)(std::floor((g_start + g_clock) / kLength)) * 10000;

@@ -25,6 +25,7 @@ struct Glyphs {
 class TextFx {
 public:
     bool Init();
+    void Shutdown();
     bool BindTarget(ID3D11Texture2D* fp16Texture);   // the layer the lyrics end up in
     ID3D11Texture2D* Output() { return out_.Get(); }
     ComPtr<ID2D1Bitmap1> TargetFor(ID3D11Texture2D* tex);   // a D2D render target over a D3D texture
@@ -62,7 +63,20 @@ private:
     float tracking_[(int)Face::Count] = {};
     ComPtr<IDWriteFont> fonts_[(int)Face::Count];
     struct Entry { Glyphs g; uint32_t used = 0; };
-    std::unordered_map<std::wstring, Entry> cache_;
+    struct CacheKey { Face f; std::wstring text; };
+    struct CacheKeyView { Face f; std::wstring_view text; };
+    struct CacheHash {
+        using is_transparent = void;
+        size_t operator()(const CacheKey& k) const noexcept { return std::hash<std::wstring_view>{}(k.text) ^ ((size_t)k.f * 0x9E3779B97F4A7C15ull); }
+        size_t operator()(const CacheKeyView& k) const noexcept { return std::hash<std::wstring_view>{}(k.text) ^ ((size_t)k.f * 0x9E3779B97F4A7C15ull); }
+    };
+    struct CacheEq {
+        using is_transparent = void;
+        bool operator()(const CacheKey& a, const CacheKey& b) const noexcept { return a.f == b.f && a.text == b.text; }
+        bool operator()(const CacheKey& a, const CacheKeyView& b) const noexcept { return a.f == b.f && a.text == b.text; }
+        bool operator()(const CacheKeyView& a, const CacheKey& b) const noexcept { return a.f == b.f && a.text == b.text; }
+    };
+    std::unordered_map<CacheKey, Entry, CacheHash, CacheEq> cache_;
     uint32_t frame_ = 0;
     float space_[(int)Face::Count] = {};
     Glyphs Build(const std::wstring& text, Face f);

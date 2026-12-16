@@ -5,6 +5,7 @@ Texture2D<float4> gB : register(t1);
 Texture2D<float4> gC : register(t2);
 Texture2D<float4> gD : register(t3);
 Texture2D<float4> gE : register(t4);   // the afterglow (half resolution)
+Texture2D<float4> gV : register(t5);   // per-letter velocity (half resolution): rg = 0.5 + v / (2 * gVmax) in layer px per exposure, premultiplied
 SamplerState gLin : register(s0);
 cbuffer Post : register(b0) {
     float2 gTexel; float gThreshold; float gKnee;
@@ -13,6 +14,9 @@ cbuffer Post : register(b0) {
     float gWeight; float gGrain; float gScan; float _pad;
     float2 gCenter; float2 gRes;
     float gStreak; float gHeat; float gTear; float gTrail;
+    float gDepth; float gBoltFlash; float gBoltX; float gBoltY;   // 3D letters: extrusion px, lightning, bolt position (uv)
+    float gMotion; float gVmax; float2 gDepthDir;
+    float4 gFlat[6];   // uv rects (left, top, right, bottom) that stay flat: the song card, labels, translation line
 };
 struct VOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 
@@ -68,26 +72,89 @@ float4 PS_Composite(VOut i) : SV_Target {
         float h1 = Hash(float2(b1, st)), h2 = Hash(float2(b2 + 31, st));
         uv.x += gTear * ((h1 > 0.7 ? (Hash(float2(b1 + 7, st)) - 0.5) * 0.07 : 0) + (h2 > 0.9 ? (Hash(float2(b2 + 3, st)) - 0.5) * 0.12 : 0));
     }
-    // chromatic split: red and blue pulled apart along the line from the centre of the action
-    float2 dir = (uv - gCenter) * float2(gRes.x / gRes.y, 1);
-    float2 off = dir * gChroma * 0.010 * float2(gRes.y / gRes.x, 1) + float2(gChroma * 0.0012, 0);
+    // chromatic split: true aspect-corrected radial separation, scaled per channel so saturated letters never cast black ghosts
+    float aspect = gRes.x / max(gRes.y, 1.0);
+    float2 dir = (uv - gCenter) * float2(aspect, 1);
+    float rDist = length(dir);
+    float2 off = (dir / max(rDist, 1e-4)) * (rDist * gChroma * 0.010) * float2(1.0 / aspect, 1) + float2(gChroma * 0.0012, 0);
     float4 core = gA.SampleLevel(gLin, uv, 0);
     if (gChroma > 0.001) {
         float4 r = gA.SampleLevel(gLin, uv + off, 0), b = gA.SampleLevel(gLin, uv - off, 0);
-        core = float4(r.r, core.g, b.b, max(core.a, max(r.a, b.a) * 0.85));
+        float rShare = saturate(r.r / max(max(r.r, max(r.g, r.b)), 1e-4));
+        float bShare = saturate(b.b / max(max(b.r, max(b.g, b.b)), 1e-4));
+        core = float4(r.r, core.g, b.b, max(core.a, max(r.a * rShare, b.a * bShare) * 0.85));
+    }
+    // per-letter motion blur: a few taps along the letter's own velocity, only where it moves fast. The sub-frame draws
+    // already smear a word; this closes the gaps between their copies and blurs each letter by how fast it really goes.
+    if (gMotion > 0.001) {
+        float4 vl = gV.SampleLevel(gLin, uv, 0);
+        if (vl.a > 0.03) {
+            float2 v = (vl.rg / vl.a - 0.5) * 2 * gVmax * gMotion;
+            float len = length(v);
+            if (len > 1.5) {
+                float2 vuv = v * (min(len, 48.0) / len) * 0.5 / gRes;
+                float4 sum = core;
+                [unroll] for (int m = 0; m < 8; m++) sum += gA.SampleLevel(gLin, uv + vuv * ((m + 0.5) / 8 - 0.5), 0);
+                core = sum / 9;
+            }
+        }
+    }
+    // 3D letters: a thin bright bevel on the lit top edge of the face, and extruded sides behind it in a darker shade of the
+    // letter's own colour. The face itself keeps its colour and glow. Small text (song card, labels) stays flat.
+    float4 wall = 0;
+    if (gDepth > 0.5) {
+        bool flat = false;
+        float2 padUv = gDepth / gRes;
+        [unroll] for (int fi = 0; fi < 6; fi++) {
+            float4 r = gFlat[fi];
+            flat = flat || (r.z > r.x && uv.x > r.x - padUv.x && uv.x < r.z + padUv.x && uv.y > r.y - padUv.y && uv.y < r.w + padUv.y);
+        }
+        if (!flat) {
+            float2 rpx = 1.5 / gRes;
+            float2 g = float2(gA.SampleLevel(gLin, uv + float2(rpx.x, 0), 0).a - gA.SampleLevel(gLin, uv - float2(rpx.x, 0), 0).a,
+                              gA.SampleLevel(gLin, uv + float2(0, rpx.y), 0).a - gA.SampleLevel(gLin, uv - float2(0, rpx.y), 0).a);
+            float gl = length(g);
+            if (gl > 0.03 && core.a > 0.3) {
+                float2 n = -g / gl;
+                float2 bolt = float2(gBoltX * gRes.x, gBoltY * gRes.y) - uv * gRes;
+                float hl = saturate(dot(n, float2(-0.35, -0.94))) + gBoltFlash * 1.5 * max(0, dot(n, bolt / max(length(bolt), 1.0)));
+                core.rgb += (core.rgb + gPw * 0.3 * core.a) * saturate(gl * 1.6) * hl * 0.55;
+            }
+            if (core.a < 0.98) {
+                float2 duv = gDepthDir * gDepth / gRes;
+                float cov = gC.SampleLevel(gLin, uv, 0).a + gC.SampleLevel(gLin, uv - duv * 0.5, 0).a;
+                if (cov > 0.002) {
+                    [loop] for (int k = 1; k <= 12; k++) {
+                        float f = k / 12.0;
+                        float4 sp = gA.SampleLevel(gLin, uv - duv * f, 0);
+                        if (sp.a > 0.4) {
+                            float wa = saturate((sp.a - 0.3) * 2.0);
+                            float3 base = sp.rgb / sp.a;
+                            float lum = dot(base, float3(0.2126, 0.7152, 0.0722));
+                            base = max(0, lerp(lum.xxx, base, 1.2));              // keep the hue, a touch richer
+                            wa *= lerp(0.4, 1.0, saturate(lum / (0.8 * gPw)));   // unlit outlines get a light touch
+                            float shade = lerp(0.55, 0.22, f) * (1 - gBoltFlash * 0.0) + gBoltFlash * 1.6 * (1 - f) * (1 - f);
+                            wall = float4(base * shade * wa, wa);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
     // back layer: half resolution, softened further into a shallow depth of field
     float2 bt = gTexel * 2.5;
     float4 back = gB.SampleLevel(gLin, uv, 0) * 0.36 +
                   (gB.SampleLevel(gLin, uv + float2(bt.x, bt.y), 0) + gB.SampleLevel(gLin, uv + float2(-bt.x, bt.y), 0) +
                    gB.SampleLevel(gLin, uv + float2(bt.x, -bt.y), 0) + gB.SampleLevel(gLin, uv + float2(-bt.x, -bt.y), 0)) * 0.16;
-    // shadow in two parts: a tight contact shadow hugging the letters (half-res coverage, nudged ~1.5 px down) and
-    // a wide, centred ambient one; together they lift the words off any desktop without a doubled, offset edge
-    float4 half0 = gD.SampleLevel(gLin, uv - float2(0, 1.5 / gRes.y), 0);
+    // shadow in two parts: tight contact shadow (using gShadowOff) + wide ambient shadow
+    float2 shOff = (dot(gShadowOff, gShadowOff) > 1e-8) ? gShadowOff : float2(0, 1.5 / max(gRes.y, 1.0));
+    float4 half0 = gD.SampleLevel(gLin, uv - shOff, 0);
     float contact = saturate(half0.a * 1.25);
     float ambient = saturate(gC.SampleLevel(gLin, uv, 0).a * 2.2);
     float sh = saturate(max(contact * 0.85, ambient * 0.55)) * gShadow;
-    float3 bloom = gD.SampleLevel(gLin, uv, 0).rgb * gGlow * (1 + gFlash * 2.5);
+    float3 gDVal = gD.SampleLevel(gLin, uv, 0).rgb;
+    float3 bloom = gDVal * gGlow * (1 + gFlash * 2.5);
     // light streaks: the bloom of the bright parts smeared sideways (anamorphic), 7 taps a side that widen
     if (gStreak > 0.004) {
         float3 sk = 0;
@@ -97,16 +164,19 @@ float4 PS_Composite(VOut i) : SV_Target {
         }
         bloom += sk * 0.22 * gStreak * gGlow;
     }
-    // afterglow: what is left in the trail beyond this frame's own glow
-    if (gTrail > 0.01) bloom += max(0, gE.SampleLevel(gLin, uv, 0).rgb - gD.SampleLevel(gLin, uv, 0).rgb) * gTrail * 1.1;
-    // long, faint halo gradients would band once the compositor quantises them: add triangular dither of about one
-    // 8-bit step, only where there is glow
+    // afterglow: what is left in the trail beyond this frame's own glow (reuses gDVal)
+    if (gTrail > 0.01) bloom += max(0, gE.SampleLevel(gLin, uv, 0).rgb - gDVal) * gTrail * 1.1;
+    // Perceptually scaled triangular dither in linear scRGB (~1 sRGB 8-bit step, without noisy dark glow halos)
     float2 px = uv * gRes;
+    float pw = max(gPw, 1e-3);
     float tri = Hash(px + frac(gTime * 3.17) * 61.0) + Hash(px.yx + 17.3 + frac(gTime * 5.71) * 43.0) - 1.0;
-    float glowAmt = saturate(max(bloom.r, max(bloom.g, bloom.b)) / (0.004 * gPw));
-    bloom = max(0, bloom + tri * (gPw / 255.0) * glowAmt);
-    float4 acc = float4(0, 0, 0, sh);
-    acc = back + acc * (1 - back.a);
+    float bPeak = max(bloom.r, max(bloom.g, bloom.b));
+    float glowAmt = saturate(bPeak / (0.004 * pw));
+    float srgbStep = pw * max(1.0 / 2048.0, 2.2 * pow(saturate(bPeak / pw), 0.58) / 255.0);
+    bloom = max(0, bloom + tri * srgbStep * glowAmt);
+    float4 acc = back;
+    acc = float4(0, 0, 0, sh) + acc * (1 - sh);
+    acc = wall + acc * (1 - wall.a);
     acc = core + acc * (1 - core.a);
     acc.rgb += bloom;
     // very fine grain on the letters only, so flat fills read as light rather than paint (never coarse enough to

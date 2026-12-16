@@ -22,7 +22,10 @@ std::vector<float> g_ring(kRing, 0.0f);
 
 uint64_t g_write = 0;             // samples written since start (never wraps in practice)
 uint32_t g_rate = 48000;
-double g_lastSampleAt = 0;
+std::atomic<double> g_lastSampleAt{0};
+std::atomic<float> g_centerFocus{0.5f};   // stereo Mid / (Mid + Side) ratio for cleaner vocal isolation
+float g_hann[kN]{};
+bool g_hannInit = false;
 // Capture clock: sample i was handed to the speakers at about g_base + i / rate. Callbacks arrive with jitter but
 // never early, so the earliest arrival seen is the best estimate; it creeps up slowly to follow clock drift and
 // re-anchors after a gap (loopback delivers nothing while the PC is silent).
@@ -52,17 +55,36 @@ void Fft(std::vector<std::complex<float>>& a) {
 }
 
 void Push(const float* s, uint32_t frames, int ch, double now) {
-    std::lock_guard<std::mutex> l(g_mu);
-    for (uint32_t i = 0; i < frames; i++) {
-        float v = 0;
-        for (int c = 0; c < ch; c++) v += s[i * ch + c];
-        g_ring[g_write++ % kRing] = v / ch;
+    if (frames == 0 || ch <= 0) return;
+    double midE = 0, sideE = 0;
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        if (ch == 2) {
+            for (uint32_t i = 0; i < frames; i++) {
+                float L = s[i * 2], R = s[i * 2 + 1];
+                float m = 0.5f * (L + R), sd = 0.5f * (L - R);
+                g_ring[g_write++ % kRing] = m;
+                midE += m * m; sideE += sd * sd;
+            }
+        } else {
+            for (uint32_t i = 0; i < frames; i++) {
+                float v = 0;
+                for (int c = 0; c < ch; c++) v += s[i * ch + c];
+                float m = v / ch;
+                g_ring[g_write++ % kRing] = m;
+                midE += m * m;
+            }
+        }
+        double b = now - (double)g_write / g_rate;
+        if (!g_baseOk || b < g_base || b - g_base > 0.05) g_base = b;
+        else g_base += 1e-6;
+        g_baseOk = true;
     }
-    double b = now - (double)g_write / g_rate;
-    if (!g_baseOk || b < g_base || b - g_base > 0.05) g_base = b;
-    else g_base += 1e-5;
-    g_baseOk = true;
-    g_lastSampleAt = now;
+    if (midE + sideE > 1e-9) {
+        float ratio = (float)(midE / (midE + sideE + 1e-9));
+        g_centerFocus.store(g_centerFocus.load(std::memory_order_relaxed) * 0.85f + ratio * 0.15f, std::memory_order_relaxed);
+    }
+    g_lastSampleAt.store(now, std::memory_order_relaxed);
 }
 
 void OnData(ma_device* d, void*, const void* in, ma_uint32 frames) {
@@ -220,7 +242,11 @@ struct Run {
 std::vector<std::complex<float>> g_buf(kN);
 
 void Reset(uint32_t rate) {
-    g_rate = rate; g_write = 0; g_read = 0; g_baseOk = false; g_lastSampleAt = 0;
+    if (!g_hannInit) {
+        for (int i = 0; i < kN; i++) g_hann[i] = 0.5f - 0.5f * std::cos(6.2831853f * i / (kN - 1));
+        g_hannInit = true;
+    }
+    g_rate = rate; g_write = 0; g_read = 0; g_baseOk = false; g_lastSampleAt.store(0, std::memory_order_relaxed);
     std::fill(g_ring.begin(), g_ring.end(), 0.0f);
 
     g = Run{};
@@ -286,17 +312,15 @@ struct ActivateDone : Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassF
 
 // Runs on its own thread; `ok` is set once the stream is running (or the attempt failed).
 void ProcessLoopbackThread(std::atomic<int>* state) {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     using Fn = HRESULT(WINAPI*)(LPCWSTR, REFIID, PROPVARIANT*, IActivateAudioInterfaceCompletionHandler*, IActivateAudioInterfaceAsyncOperation**);
     HMODULE mm = LoadLibraryW(L"Mmdevapi.dll");
     Fn activate = mm ? (Fn)GetProcAddress(mm, "ActivateAudioInterfaceAsync") : nullptr;
-    ComPtr<IAudioClient> client;
-    ComPtr<IAudioCaptureClient> cap;
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    bool isFloat = true;
-    auto fail = [&](const char* why, HRESULT hr) { LOG("analyzer: process loopback unavailable (%s 0x%08X)", why, (unsigned)hr); state->store(-1); };
-    do {
-        if (!activate) { fail("no ActivateAudioInterfaceAsync", 0); break; }
+    auto openStream = [&](ComPtr<IAudioClient>& client, ComPtr<IAudioCaptureClient>& cap, bool& isFloat, bool logFail) -> bool {
+        client.Reset(); cap.Reset(); isFloat = true;
+        auto fail = [&](const char* why, HRESULT hr) { if (logFail) LOG("analyzer: process loopback unavailable (%s 0x%08X)", why, (unsigned)hr); };
+        if (!activate || !ready) { fail("no ActivateAudioInterfaceAsync", 0); return false; }
         AUDIOCLIENT_ACTIVATION_PARAMS ap{};
         ap.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
         ap.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
@@ -306,47 +330,80 @@ void ProcessLoopbackThread(std::atomic<int>* state) {
         auto done = Microsoft::WRL::Make<ActivateDone>();
         ComPtr<IActivateAudioInterfaceAsyncOperation> op;
         HRESULT hr = activate(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, done.Get(), &op);
-        if (FAILED(hr)) { fail("activate", hr); break; }
-        if (WaitForSingleObject(done->ev, 3000) != WAIT_OBJECT_0 || FAILED(done->hr) || !done->client) { fail("activation result", done->hr); break; }
+        if (FAILED(hr)) { fail("activate", hr); return false; }
+        if (WaitForSingleObject(done->ev, 3000) != WAIT_OBJECT_0 || FAILED(done->hr) || !done->client) { fail("activation result", done->hr); return false; }
         client = done->client;
-        // the virtual device has no mix format of its own; ask for float, else 16-bit PCM
         WAVEFORMATEX wf{WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0};
         DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
         hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wf, nullptr);
         if (FAILED(hr)) {
             client = nullptr;
             done = Microsoft::WRL::Make<ActivateDone>();
-            if (FAILED(activate(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, done.Get(), &op)) || WaitForSingleObject(done->ev, 3000) != WAIT_OBJECT_0 || !done->client) { fail("re-activate", hr); break; }
+            HRESULT hr2 = activate(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient), &pv, done.Get(), &op);
+            if (FAILED(hr2) || WaitForSingleObject(done->ev, 3000) != WAIT_OBJECT_0 || FAILED(done->hr) || !done->client) { fail("re-activate", FAILED(hr2) ? hr2 : done->hr); return false; }
             client = done->client;
             wf = {WAVE_FORMAT_PCM, 2, 48000, 48000 * 4, 4, 16, 0};
             isFloat = false;
             hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, &wf, nullptr);
-            if (FAILED(hr)) { fail("initialize", hr); break; }
+            if (FAILED(hr)) { fail("initialize", hr); return false; }
         }
-        if (FAILED(hr = client->SetEventHandle(ready))) { fail("event", hr); break; }
-        if (FAILED(hr = client->GetService(IID_PPV_ARGS(&cap)))) { fail("capture client", hr); break; }
-        if (FAILED(hr = client->Start())) { fail("start", hr); break; }
+        if (FAILED(hr = client->SetEventHandle(ready))) { fail("event", hr); return false; }
+        if (FAILED(hr = client->GetService(IID_PPV_ARGS(&cap)))) { fail("capture client", hr); return false; }
+        if (FAILED(hr = client->Start())) { fail("start", hr); return false; }
+        return true;
+    };
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> cap;
+    bool isFloat = true;
+    if (!openStream(client, cap, isFloat, true)) {
+        state->store(-1);
+    } else {
         state->store(1);
-    } while (false);
+    }
     std::vector<float> buf;
+    buf.reserve(4096);
     while (state->load() == 1 && g_capRun) {
+        if (!cap) {
+            Sleep(500);
+            if (g_capRun && openStream(client, cap, isFloat, false)) LOG("analyzer: process loopback recovered");
+            continue;
+        }
         WaitForSingleObject(ready, 100);
         UINT32 n = 0;
-        while (SUCCEEDED(cap->GetNextPacketSize(&n)) && n > 0) {
-            BYTE* data; UINT32 frames; DWORD fl;
-            if (FAILED(cap->GetBuffer(&data, &frames, &fl, nullptr, nullptr))) break;
-            buf.resize(frames * 2);
-            if (fl & AUDCLNT_BUFFERFLAGS_SILENT) std::fill(buf.begin(), buf.end(), 0.0f);
-            else if (isFloat) memcpy(buf.data(), data, frames * 8);
-            else for (UINT32 i = 0; i < frames * 2; i++) buf[i] = ((const int16_t*)data)[i] / 32768.0f;
-            cap->ReleaseBuffer(frames);
-            if (frames) Push(buf.data(), frames, 2, NowSeconds());
+        HRESULT pHr = cap->GetNextPacketSize(&n);
+        if (pHr == AUDCLNT_E_DEVICE_INVALIDATED || pHr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+            LOG("analyzer: audio device invalidated (0x%08X), reconnecting", (unsigned)pHr);
+            if (client) client->Stop();
+            cap.Reset(); client.Reset();
+            continue;
+        }
+        while (SUCCEEDED(pHr) && n > 0) {
+            BYTE* data = nullptr; UINT32 frames = 0; DWORD fl = 0;
+            HRESULT bHr = cap->GetBuffer(&data, &frames, &fl, nullptr, nullptr);
+            if (FAILED(bHr)) {
+                if (bHr == AUDCLNT_E_DEVICE_INVALIDATED || bHr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+                    if (client) client->Stop();
+                    cap.Reset(); client.Reset();
+                }
+                break;
+            }
+            if (frames && !(fl & AUDCLNT_BUFFERFLAGS_SILENT)) {
+                buf.resize(frames * 2);
+                if (isFloat) memcpy(buf.data(), data, frames * 8);
+                else for (UINT32 i = 0; i < frames * 2; i++) buf[i] = ((const int16_t*)data)[i] / 32768.0f;
+                cap->ReleaseBuffer(frames);
+                Push(buf.data(), frames, 2, NowSeconds());
+            } else {
+                cap->ReleaseBuffer(frames);   // silent packets do not bump g_lastSampleAt so gap/silence detection works
+            }
+            pHr = cap->GetNextPacketSize(&n);
         }
     }
     if (client) client->Stop();
     cap = nullptr; client = nullptr;
-    CloseHandle(ready);
-    CoUninitialize();
+    if (ready) CloseHandle(ready);
+    if (mm) FreeLibrary(mm);
+    if (SUCCEEDED(coHr)) CoUninitialize();
 }
 }
 
@@ -385,7 +442,7 @@ void TestPush(const float* s, uint32_t frames, int ch, double now) { Push(s, fra
 
 MusicState State(double now) {
     MusicState& S = g.state;
-    float dt = (float)std::min(now - g.lastFrame, 0.1);
+    float dt = g.lastFrame > 0 ? (float)std::clamp(now - g.lastFrame, 0.0, 0.1) : (1.0f / 60.0f);
     g.lastFrame = now;
     // events decay smoothly between hits
     S.kick *= std::exp(-dt * 7.0f);
@@ -395,15 +452,15 @@ MusicState State(double now) {
     DetectOnsets();
 
     std::vector<std::complex<float>>& buf = g_buf;
+    float raw[kN];
     {
         std::lock_guard<std::mutex> l(g_mu);
         uint64_t start = g_write + kRing - kN;
-        for (int i = 0; i < kN; i++) {
-            float w = 0.5f - 0.5f * std::cos(6.2831853f * i / (kN - 1));   // Hann window
-            buf[i] = g_ring[(start + i) % kRing] * w;
-        }
+        for (int i = 0; i < kN; i++) raw[i] = g_ring[(start + i) % kRing];
     }
-    bool stale = now - g_lastSampleAt > 0.3;   // loopback delivers nothing while the PC is silent
+    for (int i = 0; i < kN; i++) buf[i] = raw[i] * g_hann[i];
+    double lastAt = g_lastSampleAt.load(std::memory_order_relaxed);
+    bool stale = now - lastAt > 0.3;   // loopback delivers nothing while the PC is silent
     Fft(buf);
     float hz = (float)g_rate / kN;
     auto band = [&](float f0, float f1) {
@@ -426,12 +483,13 @@ MusicState State(double now) {
     S.low = low; S.mid = mid; S.high = high; S.total = tot;
     S.silence = Approach(S.silence, quiet ? 1.0f : 0.0f, 3.0f, dt);
 
-    // spectral flatness compared with the song's own average
+    // spectral flatness compared with the song's own average (clamped to Nyquist + dt-independent smoothing)
     double lg = 0, ar = 0; int n = 0;
-    for (int k = (int)(200 / hz); k < (int)(12000 / hz); k += 2) { double v = std::abs(buf[k]) / kN + 1e-9; lg += std::log(v); ar += v; n++; }
+    int kLo = std::max(1, (int)(200 / hz)), kHi = std::min(kN / 2 - 1, (int)(12000 / hz));
+    for (int k = kLo; k < kHi; k += 2) { double v = std::abs(buf[k]) / kN + 1e-9; lg += std::log(v); ar += v; n++; }
     float flat = n ? (float)(std::exp(lg / n) / (ar / n)) : 0;
-    g.flat = g.flat * 0.8f + flat * 0.2f;
-    g.flatA = g.flatA < 0 ? flat : g.flatA * 0.995f + flat * 0.005f;
+    g.flat = Approach(g.flat, flat, 12.0f, dt);
+    g.flatA = g.flatA < 0 ? flat : Approach(g.flatA, flat, 0.3f, dt);
 
     double ms = now * 1000;
     if (low > g.lowA * 1.3f + 0.08f && low > 0.45f && ms - g.lastKick > 160) {
@@ -442,10 +500,12 @@ MusicState State(double now) {
     }
     if (high > g.highA * 1.4f + 0.06f && high > 0.35f && ms - g.lastHat > 110) { S.hat = 1; g.lastHat = ms; S.hats++; }
     if (tot > g.totSlow * 1.9f && g.totSlow < 0.4f && tot > 0.7f && ms - g.lastDrop > 4000) { S.drop = 1; g.lastDrop = ms; S.drops++; }
-    float a = 1 - std::exp(-dt * 6.0f);
-    g.lowA += (low - g.lowA) * a * 1.6f; g.highA += (high - g.highA) * a * 2.2f; g.totSlow += (tot - g.totSlow) * (1 - std::exp(-dt * 0.9f));
+    g.lowA = Approach(g.lowA, low, 9.5f, dt);
+    g.highA = Approach(g.highA, high, 13.0f, dt);
+    g.totSlow = Approach(g.totSlow, tot, 0.9f, dt);
     S.distortion = Approach(S.distortion, (g.flat > g.flatA + 0.08f && tot > 0.55f) ? 1.0f : 0.0f, 6.0f, dt);
-    S.vocal = Approach(S.vocal, std::min(1.0f, mid / std::max(0.15f, (low + high) * 0.6f)), 5.0f, dt);
+    float centerBoost = Lerp(0.75f, 1.25f, Clamp01((g_centerFocus.load(std::memory_order_relaxed) - 0.35f) / 0.5f));
+    S.vocal = Approach(S.vocal, std::min(1.0f, mid * centerBoost / std::max(0.15f, (low + high) * 0.6f)), 5.0f, dt);
     if (playing) {
         g.e3 = g.e3 < 0 ? tot : g.e3 + (tot - g.e3) * (1 - std::exp(-dt * 0.9f));
         g.eSong = g.eSong < 0 ? tot : g.eSong + (tot - g.eSong) * (1 - std::exp(-dt * 0.06f));
@@ -459,7 +519,7 @@ MusicState State(double now) {
     }
     // beat grid and shape from the tracker (speaker time = stream time + the capture clock). Loopback delivers nothing
     // while the PC is silent: after 1.5 s of that the grid is forgotten, and everything fades out at once.
-    bool gapped = stale && now - g_lastSampleAt > 1.5;
+    bool gapped = stale && now - lastAt > 1.5;
     if (gapped) { if (!g.beatGap) { g_beat.Gap(); g.beatGap = true; } } else g.beatGap = false;
     g.quietT = quiet ? g.quietT + dt : 0.0f;   // the gaps between hits of a sparse beat are not silence
     g.beatGate = Approach(g.beatGate, (stale || g.quietT > 0.3f) ? 0.0f : 1.0f, 6.0f, dt);
@@ -487,7 +547,7 @@ double SelfTest() {
         std::lock_guard<std::mutex> l(g_mu);
         double s = 0; size_t n = (size_t)(g_rate * 0.5);
         for (size_t i = 0; i < n; i++) { float v = g_ring[(g_write + kRing - 1 - i) % kRing]; s += v * v; }
-        return std::sqrt(s / n) + (NowSeconds() - g_lastSampleAt > 0.3 ? 0 : 1e-9);
+        return std::sqrt(s / n) + (NowSeconds() - g_lastSampleAt.load(std::memory_order_relaxed) > 0.3 ? 0 : 1e-9);
     };
     double before = rms(1.0);
     ma_device_config pc = ma_device_config_init(ma_device_type_playback);

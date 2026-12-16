@@ -15,6 +15,7 @@ struct Gpu {
     ComPtr<ID3D11RasterizerState> raster;
 
     bool Init();
+    void Shutdown();
     void CheckShaderReload(); // call once per frame; cheap
     void Precompile();        // compile every shader on a background thread (first use then costs nothing)
 
@@ -26,7 +27,24 @@ struct Gpu {
     int shaderGeneration = 0;
 private:
     struct Entry { ComPtr<ID3D11DeviceChild> obj; bool failed = false; };
-    std::unordered_map<std::string, Entry> cache_;
+    struct PtrKey {
+        const char* file;
+        const char* entry;
+        char kind;
+        bool operator==(const PtrKey& o) const {
+            return kind == o.kind && (file == o.file || strcmp(file, o.file) == 0) && (entry == o.entry || strcmp(entry, o.entry) == 0);
+        }
+    };
+    struct PtrHash {
+        size_t operator()(const PtrKey& k) const {
+            size_t h = (size_t)k.kind * 1315423911ull;
+            for (const char* p = k.file; *p; ++p) h = h * 131 + (unsigned char)*p;
+            h ^= 0x9e3779b97f4a7c15ull;
+            for (const char* p = k.entry; *p; ++p) h = h * 131 + (unsigned char)*p;
+            return h;
+        }
+    };
+    std::unordered_map<PtrKey, Entry, PtrHash> cache_;
     ComPtr<ID3DBlob> Compile(const char* file, const char* entry, const char* profile);
     uint64_t lastStamp_ = 0;
     double lastCheck_ = 0;

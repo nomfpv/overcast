@@ -7,6 +7,7 @@
 #include "kinetic.h"
 #include <DirectXPackedVector.h>
 #include "kinetic_post.h"
+#include "weather.h"
 #include "lyric_events.h"
 #include "kinetic_style.h"
 #include "sync.h"
@@ -15,7 +16,9 @@
 #include <set>
 #include <ctime>
 #include <array>
-#include <future>
+#include <mutex>
+#include <thread>
+#include <atomic>
 
 namespace kinetic {
 namespace {
@@ -109,6 +112,7 @@ struct LineC {
     int comp = CStack, kind = 0, index = -1, sec = 0, num = 1;   // num: how often this section has come (chorus 2 = second chorus)
     bool isBreak = false, isTitle = false, chorus = false, drop = false;
     std::wstring marquee;                       // giant title crossing the back layer during breaks
+    std::wstring trans; float transFs = 0;      // translation line under the block (setting), and its font size
 };
 struct Echo { Glyphs g; Mat world; double t0; int slot; };
 struct Ring { Glyphs g; Mat world; double t0; int slot; };
@@ -119,6 +123,7 @@ enum SecK { KVerse, KPre, KChorus, KBridge };
 struct State {
     NowPlaying np;
     uint32_t track = 0;
+    uint32_t lookTrack = 0;       // track seen by UpdateLookOnly (lyrics off); never touches track, so Frame still requests lyrics later
     Lyrics ly;
     bool hasLyrics = false;
     int idx = -99;
@@ -145,6 +150,7 @@ struct State {
     struct Pend { double at; lyricev::Event e; }; std::vector<Pend> pend;
     float sw = 1, sh = 1; bool est = false; float energy = 0.5f; double dropEvAt = -1e9;
     // song identity
+    kstyle::Text txt; bool hasTxt = false; Director dir;   // the lyrics' themes, and the last section / drop moment
     kstyle::Art artP; kstyle::Audio audio; kstyle::Decision dec; bool decided = false, lyricsSeen = false; int lastForced = -1; float lastVariety = -1;
     int lastComp = -1, lastComp2 = -1, maxChorus = 1, lastEn = -1;
     uint32_t idHash = 0;                            // artist + title, for a stable colour when the cover has none
@@ -373,8 +379,9 @@ std::vector<TI> CompVertical(const CompIn& c) {
     std::vector<int> all; for (int i = 0; i < (int)g_words.size(); i++) all.push_back(i);
     int h = PickHero(all);
     Face hf = g_ts.chorus; const Glyphs& hg = G(g_words[h], hf);
-    float iw = hg.ink.right - hg.ink.left, ih = hg.ink.bottom - hg.ink.top;
-    float hfs = std::min(100 * H * 0.7f / iw, 100 * W * 0.2f / ih), k = hfs / 100;
+    float iw = std::max(1.0f, hg.ink.right - hg.ink.left), ih = std::max(1.0f, hg.ink.bottom - hg.ink.top);
+    float sc = std::clamp(g_set.scale, 0.55f, 1.45f);
+    float hfs = std::min(100 * H * 0.7f * sc / iw, 100 * W * 0.2f * sc / ih), k = hfs / 100;
     TI ht; ht.id = h; ht.f = hf; ht.fs = hfs; ht.rot = -90; ht.slot = 1; ht.role = RHero;
     // after a -90 degree turn the ink spans x [top, bottom] and y [-right, -left]
     ht.x = 0; ht.y = 0;
@@ -409,7 +416,7 @@ std::vector<TI> CompStream(const CompIn& c) {
     int h = PickHero(all);
     float fs = c.cap / CapRatio(g_ts.hero);
     auto rows = Rows(all, g_ts.hero, fs, c.maxW);
-    while (rows.size() > 3) { fs *= 0.85f; rows = Rows(all, g_ts.hero, fs, c.maxW); }
+    for (int iter = 0; iter < 12 && rows.size() > 3 && fs > 8.0f; iter++) { fs *= 0.85f; rows = Rows(all, g_ts.hero, fs, c.maxW); }
     for (auto& r : rows) for (auto& t : r.it) if (t.id == h) { t.slot = 1; t.role = RHero; }
     return Stack(rows, c.align, 0.16f, 0.16f);
 }
@@ -439,30 +446,30 @@ float GridBeat(double t, bool calm = true) {
     float tau = std::clamp((float)g_grid.period * 0.22f, 0.06f, 0.12f);
     float hit = SHit(i - 1) * std::exp(-f * (float)g_grid.period / tau);
     float wind = Smooth(0.85f, 1.0f, f);
-    float rk = std::min(1.0f, g_set.react * 1.6f);
+    float rk = g_set.react * 1.35f;
     return (hit - 0.4f * SHit(i) * wind * (1 + 0.6f * g_build)) * g_amp * rk * (calm ? 1 - 0.9f * g_calm : 1.0f);
 }
 // beat pulse for words and accents: the grid's when there is one (plus the hero slams' own kicks), else the kicks as they come
 float BeatAt(double t) {
-    float rk = std::min(1.0f, g_set.react * 1.6f);
+    float rk = g_set.react * 1.35f;
     if (g_freeze) t = g_freezeT;
     return g_grid.on ? GridBeat(t) + Punch(t) * 0.5f * rk : Clamp01(Punch(t) * rk);
 }
 // world -> screen at time t for depth z (z > 1 nearer). sx/sy: shake etc.
 Mat View(double t, float z) {
     Cam c = CamBase(t);
+    float camOn = g_set.camera > 0.001f ? 1.0f : 0.0f;   // camera == 0 locks every zoom/drift/shake cleanly
     float amt = g_set.camera * 2 * St().camAmt;
     float tt = (float)t;
     float dx = (std::sin(tt * 0.13f) * W * 0.007f + std::sin(tt * 0.071f) * W * 0.004f) * amt;
     float dy = (std::cos(tt * 0.11f) * H * 0.006f) * amt;
     float rot = c.rot + 0.35f * std::sin(tt * 0.067f) * amt;
     float punchK = St().cam == kstyle::CamPunch ? 1.7f : St().cam == kstyle::CamLocked ? 0.4f : 1.0f;
-    float rkc = std::min(1.0f, g_set.react * 1.6f), bk = std::min(1.3f, 0.5f + 0.5f * St().camAmt);
+    float rkc = g_set.react * 1.35f, bk = std::min(1.3f, 0.5f + 0.5f * St().camAmt) * camOn;
     dx *= 1 + 1.2f * g_calm;   // a breakdown drifts slowly and wide
-    float zoom = c.zoom * (1 + 0.006f * std::sin(tt * 0.19f) * amt) * (1 + 0.016f * Punch(t) * g_set.react * 1.6f * punchK + 0.011f * GridBeat(t) * punchK);   // a push on the beat, harder on the bar's first
+    float zoom = c.zoom * (1 + 0.006f * std::sin(tt * 0.19f) * amt) * (1 + (0.016f * Punch(t) * rkc * punchK + 0.011f * GridBeat(t) * punchK) * camOn);
     zoom *= 1 + 0.05f * std::pow(g_build, 1.6f) * bk;   // a build creeps in
     if (St().cam == kstyle::CamHandheld) {
-        // a hand-held operator: a few incommensurate slow wobbles, small enough to stay readable
         dx += (std::sin(tt * 1.13f) * 0.6f + std::sin(tt * 2.31f + 1.7f) * 0.3f + std::sin(tt * 3.7f + 0.4f) * 0.1f) * W * 0.0035f * amt;
         dy += (std::cos(tt * 0.97f + 0.3f) * 0.6f + std::sin(tt * 2.03f + 2.1f) * 0.4f) * H * 0.0035f * amt;
         rot += std::sin(tt * 0.83f + 1.1f) * 0.35f * amt;
@@ -470,7 +477,7 @@ Mat View(double t, float z) {
     float du = (float)(t - S.dropAt), shake = du >= 0 && du < 1.5f ? std::exp(-du * 3.2f) * g_set.react * amt : 0;
     float shx = shake * std::sin(tt * 53) * W * 0.006f, shy = shake * std::cos(tt * 47) * H * 0.006f;
     if (du >= 0 && du < 1.2f) zoom *= 1 + 0.075f * std::exp(-du * 5.5f) * rkc * bk;   // the drop's push, released as it settles
-    float bsh = g_build * g_build * std::min(amt, 1.0f);   // a fine shake that rises with the build (fast, so it reads as tension, not drift)
+    float bsh = g_build * g_build * std::min(amt, 1.0f);   // a fine shake that rises with the build
     shx += bsh * std::sin(tt * 61) * W * 0.0022f; shy += bsh * std::cos(tt * 57) * H * 0.0022f;
     zoom *= z;
     return Mat::Translation(-c.x, -c.y) * Mat::Rotation(rot) * Mat::Scale(zoom, zoom) *
@@ -536,7 +543,7 @@ int WordFxOf(const std::wstring& w0) {
 LP WordP(const Item& it, double t) {
     LP p; float u = (float)(t - it.t); if (u < 0 || it.role == RLabel) return p;
     if (St().sweep == kstyle::SwPop && u < 0.6f) p.s = 1 + 0.12f * (1 - Spring(u, 16 * St().spring, 0.4f));   // the pop of a word switching on
-    float hold = (float)std::max(0.0, it.tEnd - it.t), r = std::min(1.0f, g_set.react * 1.6f);
+    float hold = (float)std::max(0.0, it.tEnd - it.t), r = g_set.react * 1.35f;
     switch (it.fx) {
     case FFall: { float s = Spring(u, 11, 0.45f); p.dy = -(1 - s) * 45 * r; p.rot = -(1 - s) * 6 * r; } break;
     case FRise: { float s = Spring(u, 9, 0.6f); p.dy = (1 - s) * 40 * r; } break;
@@ -564,7 +571,7 @@ LP ExitP(const LineC& L, const Item& it, int li, double t) {
     switch (L.exit) {
     case XDissolve: p.op = (1 - e) * (1 - e) * (1 - e); p.dy = -22 * e; break;
     case XFall: p.dy = 700 * e * e; p.rot = (Hash1((uint32_t)(it.word * 7 + li)) - 0.5f) * 70 * e * e; p.op = (1 - e) * (1 - e); break;
-    case XSlide: p.op = 1 - Smooth(0.0f, 0.18f, (float)(t - L.retireAt) / L.exitDur); break;   // gone before the pan peaks
+    case XSlide: p.op = 1 - Smooth(0.0f, 0.48f, (float)(t - L.retireAt) / L.exitDur); break;   // smooth fade across the pan
     case XPush: p.op = 1 - Smooth(0.0f, 0.7f, e); break;
     case XCut: p.op = t >= L.retireAt ? 0.0f : 1.0f; break;
     }
@@ -593,34 +600,32 @@ float BeatScale(const LineC& L, const Item& it, double t) {
     return 1 + amp * (1 + 0.8f * g_build) * BeatAt(t);
 }
 // glyph (whole word if li < 0) -> screen
-Mat GlyphM(const LineC& L, const Item& it, int li, double t, float& op, float layerScale = 1) {
+Mat GlyphM(const LineC& L, const Item& it, int li, double t, float& op, float layerScale = 1, float zOverride = -1) {
+    float z = zOverride > 0 ? zOverride : it.z;
     float lx = li >= 0 ? it.g.letters[li].x : 0;
     LP p = EnterP(it, li, lx, t); Add(p, ExitP(L, it, li, t)); LP wp = WordP(it, t); Add(p, wp);
-    // the beat: lit words of the live line wind up, hit on the beat and settle (titles and breaks pulse harder)
     bool live = L.retireAt > 1e17 && it.role != RLabel;
     float bs = live && t >= it.t ? BeatScale(L, it, t) : 1;
     p.s *= bs;
     float k = it.fs / 100;
-    // tracking: the block breathes apart or together as a whole, and the letters of a big word with it
     float sdx = 0, sdy = 0;
     if (live && g_spread != 0) {
         float cxw = (it.g.ink.left + it.g.ink.right) / 2 * k, cyw = (it.g.ink.top + it.g.ink.bottom) / 2 * k;
         sdx = (it.x + cxw - (L.bx0 + L.bx1) / 2) * g_spread; sdy = (it.y + cyw - (L.by0 + L.by1) / 2) * g_spread * 0.5f;
     }
-    if (li >= 0) lx = lx * (1 + g_spread * 0.35f * (live ? 1.0f : 0.0f)) + lx * (wp.s * wp.sx * bs - 1);   // letters keep their place in a word that scales
+    if (li >= 0) lx = lx * (1 + g_spread * 0.35f * (live ? 1.0f : 0.0f)) + lx * (wp.s * wp.sx * bs - 1);
     if (it.carried && t < it.c1) {
-        // travel from where the word sat in the previous line to its place in this one
         LP q = ExitP(L, it, li, t); Add(q, WordP(it, t)); op = q.op;
         if (L.retireAt > 1e17 && it.role != RLabel) q.s *= BeatScale(L, it, t);
         float e = EaseInOut((float)((t - it.c0) / (it.c1 - it.c0)));
         D2D1_POINT_2F np = LineM(L, t).TransformPoint({it.x, it.y});
         float kk = Lerp(it.ck0, k, e), rr = Lerp(it.cr0, it.rot + L.wr, e);
         return Mat::Scale(q.s * q.sx, q.s * q.sy) * Mat::Rotation(q.rot) * Mat::Translation(q.dx, q.dy) * Mat::Scale(kk, kk) * Mat::Rotation(rr) *
-               Mat::Translation(Lerp(it.cx0, np.x, e), Lerp(it.cy0, np.y, e)) * View(t, it.z) * Mat::Scale(layerScale, layerScale);
+               Mat::Translation(Lerp(it.cx0, np.x, e), Lerp(it.cy0, np.y, e)) * View(t, z) * Mat::Scale(layerScale, layerScale);
     }
     op = p.op;
     return Mat::Scale(p.s * p.sx, p.s * p.sy) * Mat::Rotation(p.rot) * Mat::Translation(lx + p.dx, p.dy) *
-           Mat::Scale(k, k) * Mat::Rotation(it.rot) * Mat::Translation(it.x, it.y) * Mat::Translation(sdx, sdy) * LineM(L, t) * View(t, it.z) *
+           Mat::Scale(k, k) * Mat::Rotation(it.rot) * Mat::Translation(it.x, it.y) * Mat::Translation(sdx, sdy) * LineM(L, t) * View(t, z) *
            Mat::Scale(layerScale, layerScale);
 }
 
@@ -656,7 +661,9 @@ Light LightOf(const LineC& L, const Item& it, double t) {
     if (t > L.sungEnd + 0.8) lvl *= Lerp(1, 0.78f, Clamp01((float)(t - L.sungEnd - 0.8) / 1.5f));
     lvl *= 1 - 0.22f * g_calm;   // a breakdown is dimmer
     float boost = g_set.hdrBoost * St().hot;
-    float hot = 1 + l.flash * (it.role == RHero ? 0.9f : 0.3f) * boost;
+    // Scale both the steady lit glow and the initial onset flash with hdrBoost so the slider is always felt
+    float steady = std::max(0.55f, 1.0f + (it.role == RHero ? 0.28f : 0.12f) * (boost - 1.0f));
+    float hot = steady + l.flash * (it.role == RHero ? 0.9f : 0.3f) * boost;
     bool live = L.retireAt > 1e17 && l.lit > 0;
     // a build flickers words toward the hot colour (the leading accent, white-hot), more of them the closer the drop
     if (g_build > 0.12f && live && Hash1((uint32_t)(it.word * 977 + (int)(t * 16) * 131 + 5)) < 0.7f * g_build * g_build + 0.04f) { flick = 0.8f; hot *= 1 + 0.35f * g_build; }
@@ -786,15 +793,86 @@ void DrawCountdown(const LineC& L, double t) {
     }
 }
 
+// the translation / romanisation line: small, centred under the block, fades in with the line and out when it leaves
+void DrawTrans(const LineC& L, double t) {
+    float a = Smooth(0, 0.5f, (float)(t - L.start));
+    if (t > L.retireAt) a *= 1 - Clamp01((float)((t - L.retireAt) / std::max(0.05f, std::min(L.exitDur, 0.4f))));
+    if (a < 0.01f) return;
+    const Glyphs& g = G(L.trans, Face::Light);
+    if (!g.geo) return;
+    float k = std::min(L.transFs / 100, W * 0.8f / std::max(1.0f, g.w));
+    float x = (L.bx0 + L.bx1) / 2 - (g.ink.left + g.ink.right) / 2 * k, y = L.by1 + H * 0.045f + g.h * k * 0.5f;
+    Geo(g, Mat::Scale(k, k) * Mat::Translation(x, y) * LineM(L, t) * View(t, 1.0f), Solid(Col(S.pal.paper, 0.8f * g_pw, 0.75f * a)), false, 0);
+}
+
 void DrawLine(const LineC& L, double t) {
     for (auto& it : L.items) {
         DrawItem(L, it, t);
         if (it.role == RLabel) DrawLabelRule(L, it, t);
     }
+    if (!L.trans.empty()) DrawTrans(L, t);
     if (L.isBreak) DrawCountdown(L, t);
 }
 
 // back layer (half resolution, defocused by the post pass): echoes of past heroes, depth copies, the break marquee
+// ---- velocity layer for the post pass's motion blur: each fast letter (or word) filled with its own velocity (layer px per
+// exposure, centred on 0.5), plus a stroke around it so the blur can smear a little past the edge. Half resolution.
+constexpr float kVmax = 96;
+void DrawVelItem(const LineC& L, const Item& it, double t) {
+    if (t < it.appear - 0.05 || it.alpha <= 0) return;
+    if (!it.early && t < it.t && it.role != RLabel && !(L.isBreak || L.isTitle)) return;
+    bool letters = LetterMode(L, it, t);
+    int n = letters ? (int)it.lg.size() : 1;
+    for (int i = 0; i < n; i++) {
+        int li = letters ? i : -1; float o1, o2;
+        Mat a = GlyphM(L, it, li, t, o1, 0.5f), b = GlyphM(L, it, li, t - kShutter, o2, 0.5f);
+        if (o1 * it.alpha <= 0.02f) continue;
+        const Glyphs& g = letters ? it.lg[i] : it.g;
+        if (!g.geo) continue;
+        D2D1_POINT_2F c{(g.ink.left + g.ink.right) / 2, (g.ink.top + g.ink.bottom) / 2};
+        auto pa = a.TransformPoint(c), pb = b.TransformPoint(c);
+        float vx = (pa.x - pb.x) * 2, vy = (pa.y - pb.y) * 2, sp = std::hypot(vx, vy);
+        if (sp < 3) continue;
+        if (sp > kVmax) { vx *= kVmax / sp; vy *= kVmax / sp; sp = kVmax; }
+        ID2D1Brush* br = Solid({0.5f + vx / (2 * kVmax), 0.5f + vy / (2 * kVmax), 0, 1});
+        Geo(g, a, br, false, 0);
+        float sc = std::sqrt(std::fabs(a._11 * a._22 - a._12 * a._21));
+        Geo(g, a, br, true, std::min(sp * 0.25f, 8.0f) * 2 / (std::max(sc, 1e-3f) * 100));
+    }
+}
+
+// ---- letters to dust: the weather turns a few sampled letter pixels into fine particles (see Weather / lyricfx.hlsl)
+std::vector<Shatter> g_shatter;
+bool g_bloomLive = false;
+// Only real moments: the exit of a chorus or drop line (it dissolves or falls), and the drop itself. A window sweeps
+// across the rect in the direction of the wind (the shader picks the side), so a line comes apart from one edge.
+void EmitShatter(double now, float dt) {
+    g_shatter.clear();
+    float amt = g_set.shatter;
+    if (amt < 0.01f || dt <= 0) return;
+    const bool every = amt > 1.5f;   // test aid (OVERCAST_LY_SHATTER=2): every dissolving line, not only the strong ones
+    amt = std::min(amt, 1.0f);
+    for (auto& L : S.lines) {
+        if (!(every || L.chorus || L.drop) || L.isBreak || (L.exit != XDissolve && L.exit != XFall)) continue;
+        double u = now - L.retireAt;
+        if (u < 0 || u > L.exitDur || g_shatter.size() >= 6) continue;
+        Mat m = LineM(L, now) * View(now, 1.0f);
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (int k = 0; k < 4; k++) {
+            auto p = m.TransformPoint({k & 1 ? L.bx1 : L.bx0, k & 2 ? L.by1 : L.by0});
+            x0 = std::min(x0, p.x); x1 = std::max(x1, p.x); y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+        }
+        float pad = (x1 - x0) * 0.05f + 6;
+        float e = (float)(u / L.exitDur);
+        g_shatter.push_back({x0 - pad, y0 - pad, x1 + pad, y1 + pad, 110 * amt * dt / L.exitDur, std::max(0.0f, e - 0.3f), std::min(1.0f, e + 0.05f), 0});
+    }
+    double du = now - S.dropAt;
+    if (du >= 0 && du < 0.35 && g_shatter.size() < 8) {
+        float e = (float)(du / 0.35);
+        g_shatter.push_back({S.sceneX, S.sceneY, S.sceneX + W, S.sceneY + H, 70 * amt * dt / 0.35f, std::max(0.0f, e - 0.35f), std::min(1.0f, e + 0.05f), 0});
+    }
+}
+
 void DrawBack(double t) {
     const float hs = 0.5f;
     for (auto& e : S.echoes) {
@@ -819,10 +897,8 @@ void DrawBack(double t) {
             if (it.role != RHero || t < it.t) continue;
             Light l = LightOf(L, it, t);
             for (int d = 1; d <= 2; d++) {
-                float op; Mat m = GlyphM(L, it, -1, t, op);
-                Item tmp = it; tmp.z = it.z * (1 - 0.09f * d);
-                Mat md = GlyphM(L, tmp, -1, t, op, hs);
-                (void)m;
+                float op;
+                Mat md = GlyphM(L, it, -1, t, op, hs, it.z * (1 - 0.09f * d));
                 Geo(it.g, md, Solid(Col(Slot(d == 1 ? 2 : 1), 1.2f * g_pw, (d == 1 ? 0.22f : 0.12f) * op * Smooth(0.6f, 1, l.lit))), true, 0.02f);
             }
         }
@@ -843,7 +919,7 @@ void DrawRings(double t) {
 // behind the type so nothing under them gets unreadable.
 void DrawShock(double t) {
     float du = (float)(t - S.dropAt); if (du < 0 || du > 1.2f) return;
-    float rk = std::min(1.0f, g_set.react * 1.6f) * (0.6f + 0.4f * g_hard); if (rk < 0.02f) return;
+    float rk = g_set.react * 1.35f * (0.6f + 0.4f * g_hard); if (rk < 0.02f) return;
     auto* ctx = Ctx(); ctx->SetTransform(Mat::Translation(S.sceneX + W / 2, S.sceneY + H / 2));
     float diag = std::hypot(W, H) * 0.5f;
     for (int r = 0; r < 2; r++) {
@@ -924,6 +1000,8 @@ const char* EvName(lyricev::Kind k) {
 }
 void SendEv(const lyricev::Event& e) {
     lyricev::Push(e);
+    if (e.kind == lyricev::Kind::SectionIn) { S.dir.sectionSerial++; S.dir.section = e.section; S.dir.strength = e.strength; }
+    else if (e.kind == lyricev::Kind::Drop) { S.dir.dropSerial++; S.dir.strength = e.strength; }
     if (demo::Active()) LOG("ev %-10s song %7.3f strength %.2f dur %.2f variant %d section %d at %.2f,%.2f%s", EvName(e.kind), demo::Position(), e.strength, e.duration, e.variant, e.section, e.x, e.y, e.estimated ? " est" : "");
 }
 // at = when the visual starts on the frame clock; later ones wait in the queue
@@ -1033,6 +1111,7 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     c.isBreak = kind == 1; c.isTitle = kind == 2;
     c.start = t0; c.next = nextL ? t0 + (nextL->t - (L ? L->t : 0)) : 0;
     c.bx0 = x0; c.by0 = y0; c.bx1 = x1; c.by1 = y1;
+    if (kind == 0 && L && g_set.translation && !L->trans.empty() && !L->adlibOnly) { c.trans = L->trans; c.transFs = H * 0.036f / CapRatio(Face::Light); }
     // reading order for staggers
     std::vector<int> ord(tis.size()); for (size_t i = 0; i < ord.size(); i++) ord[i] = (int)i;
     std::sort(ord.begin(), ord.end(), [&](int a, int b) { return tis[a].id < tis[b].id; });
@@ -1095,7 +1174,7 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     double firstWord = c.items.empty() ? t0 : t0; for (auto& it : c.items) firstWord = std::min(firstWord, it.t);
     float panDist = 1.0f;
     int ease = 0; float mdur = 0.65f; double mt0 = now;
-    static const float dirs[4][2] = {{1, 0}, {0, 1}, {1, 0}, {0, -1}};
+    static const float dirs[4][2] = {{1, 0}, {0, 1}, {-1, 0}, {0, -1}};
     if (tr == TPan || tr == TWhip) {
         const float* d = dirs[S.panDir++ % 4];
         if (k == KBridge) d = dirs[1];
@@ -1111,19 +1190,22 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
     float ax = align == 0 ? -W / 2 + mx + bw / 2 + W * Rnd(0, 0.05f) : align == 2 ? W / 2 - mx - bw / 2 - W * Rnd(0, 0.05f) : 0;
     float ay = (k == KBridge ? H * 0.06f : 0) + H * Rnd(-0.05f, 0.05f);
     if (comp == CVertical) ax = -bw * 0.05f;
-    ax = std::clamp(ax, -W / 2 + mx + bw / 2, W / 2 - mx - bw / 2); ay = std::clamp(ay, -H / 2 + my + bh / 2, H / 2 - my - bh / 2);
-    if (bw > W - 2 * mx) ax = 0;
-    if (bh > H - 2 * my) ay = 0;
+    // Guard clamp bounds before calling std::clamp (oversized blocks had lo > hi -> UB)
+    float axLim = W / 2 - mx - bw / 2, ayLim = H / 2 - my - bh / 2;
+    ax = axLim > 0 ? std::clamp(ax, -axLim, axLim) : 0.0f;
+    ay = ayLim > 0 ? std::clamp(ay, -ayLim, ayLim) : 0.0f;
     if (tr == TDrift) {
-        // the camera follows a little toward the new block: a slow continuous drift instead of a cut
+        // the camera follows a little toward the new block unless camera == 0 (true lock)
         Cam c0 = from; float a = -from.rot * kPi / 180, ca = std::cos(a), sa = std::sin(a);
-        float follow = cp == kstyle::CamLocked ? 0.04f : 0.18f, fx = ax * follow, fy = ay * follow;
+        float follow = g_set.camera <= 0.001f ? 0.0f : (cp == kstyle::CamLocked ? 0.04f : 0.18f);
+        float fx = ax * follow, fy = ay * follow;
         to.x = c0.x + (fx * ca - fy * sa) / to.zoom; to.y = c0.y + (fx * sa + fy * ca) / to.zoom; to.rot = from.rot;
     }
     {
         float a = -to.rot * kPi / 180, ca = std::cos(a), sa = std::sin(a);
         c.wx = to.x + (ax * ca - ay * sa) / to.zoom; c.wy = to.y + (ax * sa + ay * ca) / to.zoom; c.wr = -to.rot;
-        if (St().tilt > 0 && kind == 0) c.wr += Rnd(-St().tilt, St().tilt);   // loose, hand-set placement
+        if (St().tilt > 0 && kind == 0) c.wr += Rnd(-St().tilt, St().tilt);
+        else if (kind == 0 && chaos > 0.25f) c.wr += Rnd(-2.2f, 2.2f) * (chaos - 0.25f);
     }
     // previous lines leave
     int exit = tr == TPan || tr == TWhip ? XSlide : tr == TPush ? XPush : tr == TCut ? XCut : XDissolve;
@@ -1195,9 +1277,9 @@ void Show(const Line* L, int index, double now, double t0, double dur, const Lin
         else { en = St().enterBridge; early = false; }
         if (fast) { en = ERise; early = true; }
         if (lineEn >= 0 && !kind && !fast && (en == ERise || en == EDrop)) en = lineEn;
-        if (g_set.themeSet == 1 && !hero && k != KBridge) en = EDrop;
+        if (g_set.themeSet == 1 && !hero && k != KBridge && en != EWave) en = EDrop;
         if (g_set.themeSet == 2 && (en == ESlam || en == EGlitch || en == EDrop)) en = hero ? EFade : ERise;
-        if (g_set.themeSet == 3 && en != ETrack) en = EDrop;
+        if (g_set.themeSet == 3 && en != ETrack && en != EWave) en = EDrop;
         if (est) { en = hero ? EFade : ERise; early = true; }
         it.enter = en; it.early = early;
         it.appear = early ? c.enterAt + it.order * (k == KChorus ? 0.18 : 0.3) : it.t - (en == ESlam || en >= ESpin ? 0.0 : 0.08);
@@ -1350,30 +1432,54 @@ ArtResult DecodeArt(std::vector<uint8_t> bytes, float white) {
     return r;
 }
 
-std::future<ArtResult> g_artJob;
+std::atomic<uint32_t> g_artGen{0};
+std::mutex g_artMu;
+ArtResult g_artReady;
+uint32_t g_artReadyGen = 0;
+bool g_artHasReady = false;
+bool g_artNoBitmap = false;   // a cover was taken without making its bitmap (lyrics off): Frame reloads it
 
+// Non-blocking worker decode: never stalls the render thread in ~future(), and discards stale covers by generation!
 void LoadArt(const std::vector<uint8_t>& bytes) {
+    uint32_t gen = ++g_artGen;
     S.art.Reset(); S.artBlur.Reset(); S.hasArtPal = false; S.artP = {};
+    { std::lock_guard<std::mutex> lk(g_artMu); g_artHasReady = false; g_artReady = {}; g_artReadyGen = 0; }
     if (bytes.empty()) return;
-    g_artJob = std::async(std::launch::async, DecodeArt, bytes, g_pw);   // a newer job simply replaces an older one
+    float pw = g_pw;
+    std::thread([bytes, pw, gen] {
+        ArtResult r = DecodeArt(bytes, pw);
+        if (g_artGen.load() != gen) return;
+        std::lock_guard<std::mutex> lk(g_artMu);
+        if (g_artGen.load() == gen) { g_artReady = std::move(r); g_artReadyGen = gen; g_artHasReady = true; }
+    }).detach();
 }
 
-// once per frame: take a finished cover from the worker
-void PollArt() {
-    if (!g_artJob.valid() || g_artJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
-    ArtResult r = g_artJob.get();
-    S.art = HalfBitmap(r.px, r.w, r.h); S.artBlur.Reset();
+// once per frame: take a finished cover from the worker (returns true if new art arrived)
+bool PollArt(bool uploadBitmap = true) {
+    ArtResult r;
+    {
+        std::lock_guard<std::mutex> lk(g_artMu);
+        if (!g_artHasReady || g_artReadyGen != g_artGen.load()) return false;
+        r = std::move(g_artReady);
+        g_artHasReady = false;
+    }
+    if (uploadBitmap && g_text.Ctx()) { S.art = HalfBitmap(r.px, r.w, r.h); g_artNoBitmap = false; }
+    else if (!uploadBitmap) g_artNoBitmap = true;
+    S.artBlur.Reset();
     S.artP = r.art;
     S.hasArtPal = r.hasPal; S.artPal = r.pal;
+    return true;
 }
-float HueToward(float h, float target, float k) { float d = std::fmod(target - h + 1.5f, 1.0f) - 0.5f; return std::fmod(h + d * k + 1, 1.0f); }
+float HueToward(float h, float target, float k) {
+    float d = std::fmod(std::fmod(target - h + 0.5f, 1.0f) + 1.0f, 1.0f) - 0.5f;
+    return std::fmod(std::fmod(h + d * k, 1.0f) + 1.0f, 1.0f);
+}
 // the direction grades the cover's colours: which one is the light, how saturated, duotone or mono, warm or cold
 Pal StylePal(const LyricSettings& set) {
     float h1 = S.artP.h1, s1 = S.artP.s1, h2 = S.artP.h2;
-    if (!set.autoAccent) { float v; ToHsv({set.accent[0], set.accent[1], set.accent[2]}, h1, s1, v); h2 = h1 + 0.42f; }
+    if (!set.autoAccent) { float v; ToHsv({set.accent[0], set.accent[1], set.accent[2]}, h1, s1, v); h2 = std::fmod(h1 + 0.42f, 1.0f); }
     else if (!S.artP.valid || S.artP.sat < 0.08f) {
-        // no usable cover colour: the song's own hues from a hash of artist + title, stable per song, second hue 0.33-0.5 away
-        h1 = Hash1(S.idHash); h2 = h1 + 0.33f + 0.17f * Hash1(S.idHash ^ 0x9E3779B9u); s1 = 0.7f;
+        h1 = Hash1(S.idHash); h2 = std::fmod(h1 + 0.33f + 0.17f * Hash1(S.idHash ^ 0x9E3779B9u), 1.0f); s1 = 0.7f;
     }
     float k = St().sat;
     auto col = [](float h, float s, float v) { return Lin(Hsv(h, Clamp01(s), v)); };
@@ -1381,10 +1487,11 @@ Pal StylePal(const LyricSettings& set) {
     switch (St().pal) {
     case kstyle::PalAccent: p.a = col(h1, 0.8f * k, 1); p.b = col(h1 + 0.04f, 0.55f * k, 1); break;
     case kstyle::PalMono: p.a = col(h1, 0.06f, 1); p.b = col(h1, 0.12f, 0.9f); p.paper = col(h1, 0.03f, 0.95f); break;
-    case kstyle::PalRed: p.a = set.autoAccent && S.artP.valid && S.artP.sat >= 0.08f ? col(h1, 0.9f, 1) : col(0.995f, 0.92f, 1); p.b = col(0.0f, 0.0f, 1); p.paper = col(0, 0, 0.97f); break;
+    // Respect manual user accent in Brutalist (PalRed) and Terminal (PalPhosphor) as well!
+    case kstyle::PalRed: p.a = (!set.autoAccent || (S.artP.valid && S.artP.sat >= 0.08f)) ? col(h1, 0.9f, 1) : col(0.995f, 0.92f, 1); p.b = col(0.0f, 0.0f, 1); p.paper = col(0, 0, 0.97f); break;
     case kstyle::PalWarm: p.a = col(HueToward(h1, 0.07f, 0.65f), 0.75f * k, 1); p.b = col(HueToward(h2, 0.97f, 0.5f), 0.5f * k, 1); p.paper = Lin(C3{1, 0.93f, 0.82f}); break;
     case kstyle::PalCold: p.a = col(HueToward(h1, 0.58f, 0.7f), 0.45f * k, 1); p.b = col(0.5f, 0.3f * k, 1); p.paper = Lin(C3{0.9f, 0.95f, 1}); break;
-    case kstyle::PalPhosphor: { float ph = S.artP.warm > 0.15f ? 0.1f : 0.36f; p.a = col(ph, 0.85f * k, 1); p.b = col(ph, 0.5f * k, 1); p.paper = Mix(Lin(C3{1, 1, 1}), p.a, 0.45f); } break;
+    case kstyle::PalPhosphor: { float ph = !set.autoAccent ? h1 : (S.artP.warm > 0.15f ? 0.1f : 0.36f); p.a = col(ph, 0.85f * k, 1); p.b = col(ph, 0.5f * k, 1); p.paper = Mix(Lin(C3{1, 1, 1}), p.a, 0.45f); } break;
     case kstyle::PalPastel: p.a = col(h1, 0.38f * k, 1); p.b = col(h2, 0.32f * k, 1); p.paper = Mix(Lin(C3{1, 1, 1}), p.a, 0.08f); break;
     case kstyle::PalSunset: p.a = col(HueToward(h1, 0.05f, 0.75f), 0.85f * k, 1); p.b = col(HueToward(h2, 0.92f, 0.75f), 0.7f * k, 1); p.paper = Lin(C3{1, 0.95f, 0.9f}); break;
     case kstyle::PalDeep: p.a = col(h1, 0.75f * k, 0.95f); p.b = col(0.11f, 0.6f * k, 1); p.paper = Lin(C3{0.98f, 0.94f, 0.9f}); break;
@@ -1417,6 +1524,12 @@ Pal GradeSec(Pal p, int sec, int num) {
 // pick (or re-pick) the song's direction and apply it
 void Decide(const LyricSettings& set, const char* when, bool provisional) {
     kstyle::Text tx; if (S.hasLyrics) tx = kstyle::AnalyzeLyrics(S.ly);
+    {   // a title that names the season counts as much as the words
+        std::wstring ti = LowerW(S.np.title);
+        for (const wchar_t* w : {L"christmas", L"xmas", L"snow", L"winter", L"frost", L"blizzard", L"\u96ea", L"\u51ac"}) if (ti.find(w) != std::wstring::npos) tx.winter = 1;
+        for (const wchar_t* w : {L"summer", L"sunshine", L"sunny", L"sunrise", L"\u590f"}) if (ti.find(w) != std::wstring::npos) tx.sunny = std::max(tx.sunny, 0.8f);
+    }
+    S.txt = tx; S.hasTxt = S.hasLyrics || !S.np.title.empty();
     S.dec = kstyle::Direct(S.artP, tx, S.audio, S.np.artist, S.np.title, g_set.look, g_set.variety);
     g_style = S.dec.st; ApplyType();
     S.maxChorus = 1; for (auto& L : S.ly.lines) if (L.sec.type == SectionType::Chorus) S.maxChorus = std::max(S.maxChorus, L.sec.num);
@@ -1447,24 +1560,26 @@ void DrawBackground(float sw, float sh, const MusicState& ms) {
     }
     if (g_set.background == 3 || g_set.background == 4) {
         float t = (float)S.lastFrame; C3 a = S.pal.a, b = S.pal.b;
-        D2D1_GRADIENT_STOP stops[3] = {{0, Col(a, 0.3f * g_pw, o)}, {0.55f, {0.03f * g_pw, 0.03f * g_pw, 0.04f * g_pw, o}}, {1, Col(b, 0.25f * g_pw, o)}};
+        // Apply g_set.dim to gradient/animated backdrops too (dim 0 -> lighter, dim 1 -> deeper darks)
+        float bright = Lerp(1.35f, 0.35f, Clamp01(g_set.dim));
+        D2D1_GRADIENT_STOP stops[3] = {{0, Col(a, 0.3f * bright * g_pw, o)}, {0.55f, {0.03f * bright * g_pw, 0.03f * bright * g_pw, 0.04f * bright * g_pw, o}}, {1, Col(b, 0.25f * bright * g_pw, o)}};
         ComPtr<ID2D1GradientStopCollection> sc; ctx->CreateGradientStopCollection(stops, 3, &sc);
         float cx = sw * (0.5f + (g_set.background == 4 ? 0.25f * std::sin(t * 0.11f) : 0)), cy = sh * (0.45f + (g_set.background == 4 ? 0.2f * std::cos(t * 0.07f) : 0));
         ComPtr<ID2D1RadialGradientBrush> rb; ctx->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties({cx, cy}, {0, 0}, sw * (0.8f + ms.total * 0.05f), sh * 0.9f), sc.Get(), &rb);
-        ctx->FillRectangle({0, 0, sw, sh}, rb.Get());
+        if (rb) ctx->FillRectangle({0, 0, sw, sh}, rb.Get());
     }
 }
 
 void DrawInfo(float sw, float sh, double now) {
     if (!g_set.showInfo || !S.np.valid || S.np.title.empty()) return;
     auto* ctx = Ctx();
-    float s = sh / 1080.0f, x = sw * 0.03f, y = sh * 0.935f, art = 46 * s;
+    float s = (sh / 1080.0f) * std::clamp(g_set.scale, 0.75f, 1.35f), x = sw * 0.03f, y = sh * 0.935f, art = 46 * s;
     if (S.art) { ctx->SetTransform(Mat::Identity()); ctx->DrawBitmap(S.art.Get(), {x, y - art, x + art, y}, 0.85f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC); }
     else { ctx->SetTransform(Mat::Identity()); ctx->FillRectangle({x, y - art, x + art, y}, Solid(Col(S.pal.a, 0.5f * g_pw, 0.5f))); }
     float tx = x + art + 14 * s;
-    // static and small: hinted DirectWrite text, sharper than outlines at this size
+    std::wstring artist = S.np.artist.size() > 48 ? S.np.artist.substr(0, 46) + L"…" : S.np.artist;
     g_text.DrawUi(S.np.title.size() > 48 ? S.np.title.substr(0, 46) + L"…" : S.np.title, Face::Ui, 15 * s, tx, y - art + 12 * s, Col(S.pal.paper, 0.85f * g_pw, 0.9f));
-    g_text.DrawUi(S.np.artist, Face::Light, 10.5f * s, tx, y - art + 31 * s, Col(S.pal.paper, 0.8f * g_pw, 0.6f));
+    g_text.DrawUi(artist, Face::Light, 10.5f * s, tx, y - art + 31 * s, Col(S.pal.paper, 0.8f * g_pw, 0.6f));
     if (S.np.duration > 0) {
         float p = Clamp01((float)(S.np.Position(now) / S.np.duration)), bw = 170 * s;
         ctx->SetTransform(Mat::Identity());
@@ -1474,11 +1589,20 @@ void DrawInfo(float sw, float sh, double now) {
 }
 
 void DrawClock(float sw, float sh) {
-    time_t tt = time(nullptr); tm lt; localtime_s(&lt, &tt);
-    wchar_t hm[16]; swprintf_s(hm, L"%02d:%02d", lt.tm_hour, lt.tm_min);
-    static const wchar_t* days[] = {L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"};
-    static const wchar_t* months[] = {L"January", L"February", L"March", L"April", L"May", L"June", L"July", L"August", L"September", L"October", L"November", L"December"};
-    wchar_t date[64]; swprintf_s(date, L"%s, %d %s", days[lt.tm_wday], lt.tm_mday, months[lt.tm_mon]);
+    static time_t lastMin = -1;
+    static std::wstring hm, date;
+    time_t tt = time(nullptr);
+    if (tt / 60 != lastMin) {
+        tm lt{};
+        if (localtime_s(&lt, &tt) == 0) {
+            lastMin = tt / 60;
+            wchar_t b1[16]; swprintf_s(b1, L"%02d:%02d", lt.tm_hour, lt.tm_min); hm = b1;
+            static const wchar_t* days[] = {L"Sunday", L"Monday", L"Tuesday", L"Wednesday", L"Thursday", L"Friday", L"Saturday"};
+            static const wchar_t* months[] = {L"January", L"February", L"March", L"April", L"May", L"June", L"July", L"August", L"September", L"October", L"November", L"December"};
+            wchar_t b2[64]; swprintf_s(b2, L"%s, %d %s", days[std::clamp(lt.tm_wday, 0, 6)], lt.tm_mday, months[std::clamp(lt.tm_mon, 0, 11)]); date = b2;
+        }
+    }
+    if (hm.empty()) return;
     const Glyphs& g = G(hm, Face::Thin); float k = sh * 0.22f / 100 / CapRatio(Face::Thin);
     Geo(g, Mat::Scale(k, k) * Mat::Translation(sw / 2, sh * 0.46f), Solid(Col(S.pal.paper, 0.9f * g_pw, 0.85f)), false, 0);
     const Glyphs& d = G(date, Face::Serif); float kd = sh * 0.04f / 100 / CapRatio(Face::Serif);
@@ -1490,8 +1614,56 @@ void DrawClock(float sw, float sh) {
 
 void Init() {}
 
+void Shutdown() {
+    ++g_artGen;
+    S.art.Reset(); S.artBlur.Reset();
+    S.artId = 0; S.artP = {}; S.hasArtPal = false; g_artNoBitmap = false;   // the cover reloads after a device reset
+    S.lines.clear(); S.echoes.clear(); S.rings.clear(); S.pend.clear();
+    kpost::Shutdown();
+}
+
+void UpdateLookOnly(double now, float dt, const LyricSettings& set) {
+    g_set = set;
+    if (demo::Active()) { demo::Advance(dt); now = demo::Clock(); }
+    MusicState ms = demo::Active() ? demo::Music() : analyzer::State(now);
+    S.mood = Approach(S.mood, Clamp01(ms.total * 0.5f + ms.sectionEnergy * 0.4f + ms.distortion * 0.2f), 0.5f, dt);
+    S.np = demo::Active() ? demo::Playing() : media::Snapshot();
+    if (S.np.valid && S.np.trackId != S.lookTrack) {
+        S.lookTrack = S.np.trackId;
+        S.decided = false; S.audio = {}; S.lastComp = S.lastComp2 = S.lastEn = -1;
+        S.idHash = HashStr(LowerW(S.np.artist + L"|" + S.np.title));
+    }
+    if (S.np.artId != S.artId) { S.artId = S.np.artId; LoadArt(S.np.art ? *S.np.art : std::vector<uint8_t>{}); }
+    bool newArt = PollArt(false);
+    if (S.np.valid && S.np.playing) kstyle::Listen(S.audio, ms, dt);
+    if ((!S.decided || newArt) && S.np.valid && !S.np.title.empty()) Decide(set, newArt ? "cover (weather look)" : "weather look", false);
+    Pal target = StylePal(set);
+    auto ease = [&](C3& c, C3 t) { c.r = Approach(c.r, t.r, 6, dt); c.g = Approach(c.g, t.g, 6, dt); c.b = Approach(c.b, t.b, 6, dt); };
+    if (S.prevNow == 0) S.pal = target;
+    ease(S.pal.a, target.a); ease(S.pal.b, target.b); ease(S.pal.paper, target.paper);
+    S.prevNow = now;
+}
+
 float WeatherMood() { return S.mood; }
+SongMood CurrentMood() {
+    SongMood m;
+    m.valid = S.decided && S.np.valid && S.hasTxt;
+    m.sad = Clamp01(S.txt.loss * 1.3f + S.txt.dream * 0.1f);
+    m.winter = S.txt.winter; m.sunny = Clamp01(S.txt.sunny + S.txt.heat * 0.6f + S.txt.party * 0.2f);
+    m.warmth = S.artP.valid ? Clamp01(S.artP.warm * 2 + 0.5f) : 0.5f;
+    m.darkness = S.artP.valid ? Clamp01(1 - S.artP.lum) : 0.5f;
+    m.energy = Clamp01(S.audio.seconds > 1 ? S.audio.energy : S.mood);
+    return m;
+}
+Director CurrentDirector() { return S.dir; }
 ID3D11ShaderResourceView* LettersSrv() { return kpost::FrontSrv(); }
+ID3D11ShaderResourceView* BloomSrv() { return g_bloomLive && g_set.lightSpill ? kpost::BloomSrv() : nullptr; }
+int TakeShatters(Shatter* out, int maxN) {
+    int n = std::min((int)g_shatter.size(), maxN);
+    for (int i = 0; i < n; i++) out[i] = g_shatter[i];
+    g_shatter.clear();
+    return n;
+}
 int LayoutCount() { return CCount; }
 int StyleCount() { return kstyle::Count(); }
 const char* StyleName(int i) { return kstyle::Name(i); }
@@ -1520,11 +1692,22 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     if (pwTest > 0) g_pw = pwTest;   // test aid: see the layer as an SDR (1.0) or another paper white would
     static int lookTest = [] { wchar_t b[16]; return GetEnvironmentVariableW(L"OVERCAST_LYRICS_LOOK", b, 16) ? _wtoi(b) : -1; }();
     if (lookTest >= 0) g_set.look = lookTest;   // test aid: force a style preset
+    // test aids: OVERCAST_LY_DEPTH / _SHATTER / _BLUR override the 3D depth, letters-to-dust and letter blur amounts
+    auto envF = [](const wchar_t* n, float& v) { wchar_t b[16]; if (GetEnvironmentVariableW(n, b, 16)) v = (float)_wtof(b); };
+    envF(L"OVERCAST_LY_DEPTH", g_set.depth3d); envF(L"OVERCAST_LY_SHATTER", g_set.shatter); envF(L"OVERCAST_LY_BLUR", g_set.letterBlur);
+    g_bloomLive = false; g_shatter.clear();
     if (demo::Active()) { demo::Advance(dt); now = demo::Clock(); }
     S.lastFrame = now;
     MusicState ms = demo::Active() ? demo::Music() : analyzer::State(now);
     S.mood = Approach(S.mood, Clamp01(ms.total * 0.5f + ms.sectionEnergy * 0.4f + ms.distortion * 0.2f), 0.5f, dt);
-    if (!set.enabled) { S.pend.clear(); return false; }
+    if (!set.enabled) {
+        if (!S.lines.empty() || !S.echoes.empty() || !S.rings.empty()) {
+            S.lines.clear(); S.echoes.clear(); S.rings.clear(); S.idx = -99;
+            kpost::ClearOut();
+        }
+        S.pend.clear();
+        return false;
+    }
     S.sw = (float)width; S.sh = (float)height; S.est = S.ly.estimated; S.energy = Clamp01(ms.sectionEnergy);
 
     // scene rectangle (lyrics area) inside the monitor
@@ -1569,8 +1752,10 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         }
         else if (!S.np.title.empty()) lyrics::Request(S.track, S.np.title, S.np.artist, S.np.album, S.np.duration);
     }
-    if (S.np.artId != S.artId) { S.artId = S.np.artId; LoadArt(S.np.art); }
-    PollArt();
+    if (g_artNoBitmap && !S.art) { g_artNoBitmap = false; S.artId = 0; }   // look-only mode consumed the cover without a bitmap
+    if (S.np.artId != S.artId) { S.artId = S.np.artId; LoadArt(S.np.art ? *S.np.art : std::vector<uint8_t>{}); }
+    bool newArt = PollArt(true);
+    if (newArt && S.lastComp < 0 && S.decided) S.decided = false;   // cover arrived during intro: let art inform the song's direction!
     Lyrics got;
     bool have = lyrics::Take(S.track, got);
     if (!have && demo::Active() && S.demoDeliverAt > 0 && now >= S.demoDeliverAt) { got = S.demoDeliver; have = true; S.demoDeliverAt = 0; }
@@ -1633,7 +1818,8 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         static LyricSettings last; static bool init = false;
         bool colour = init && (last.autoAccent != set.autoAccent || last.accent[0] != set.accent[0] || last.accent[1] != set.accent[1] || last.accent[2] != set.accent[2] || last.look != set.look);
         bool layout = init && (last.scale != set.scale || last.area != set.area || last.layout != set.layout || last.themeSet != set.themeSet ||
-                               last.look != set.look || last.background != set.background);
+                               last.look != set.look || last.background != set.background || last.choreo != set.choreo || last.translation != set.translation ||
+                               std::fabs(last.variety - set.variety) > 0.01f);
         if (colour) S.pal = target;
         if (layout && S.hasLyrics && S.idx >= 0) {
             for (auto& l : S.lines) if (!l.isTitle) Retire(l, now, XDissolve, 0.12f);
@@ -1644,7 +1830,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     S.status = demo::Active() ? std::wstring(L"demo song") : lyrics::Status();
     if (S.dec.st.name[0]) S.status += L" | now showing: " + Widen(S.dec.st.name) + (g_set.look > 0 ? L" (chosen)" : L" (follows the song)");
 
-    sync::Update(S.ly, S.track, S.np, now);
+    if (set.autoSync) sync::Update(S.ly, S.track, S.np, now);
     double pos = S.np.Position(now) + set.offset + (set.autoSync ? sync::Offset() : 0.0);
     if (demo::Active()) pos = demo::Position();
     bool playing = S.np.valid && S.np.playing;
@@ -1665,7 +1851,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
 
     // ---- the music's beat grid and shape for this frame (GridBeat, BeatAt and everything that follows the build, breakdown, drop)
     {
-        float rk = std::min(1.0f, set.react * 1.6f);
+        float rk = set.react * 1.35f;
         bool want = playing && ms.beatPeriod > 0.2 && ms.beatPeriod < 1.6 && ms.beatConf >= (g_grid.on ? 0.4f : 0.5f);   // a little hysteresis: no flicker around 0.5
         g_grid.on = want; g_grid.prev = ms.nextBeatAt - ms.beatPeriod; g_grid.period = ms.beatPeriod > 0 ? ms.beatPeriod : 0.5; g_grid.idx = ms.beatIndex; g_grid.bars = ms.barConf >= 0.5f;
         float bpm = ms.beatPeriod > 0 ? (float)(60.0 / ms.beatPeriod) : ms.bpm;
@@ -1746,7 +1932,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
             float k = it.fs / 100;
             S.echoes.push_back({it.g, Mat::Scale(k, k) * Mat::Rotation(it.rot) * Mat::Translation(it.x, it.y) * LineM(L, it.t), it.t, 2});
         }
-        if (it.role == RHero && it.enter == ESlam && it.t > S.prevNow && it.t <= now) {
+        if (it.role == RHero && it.enter == ESlam && it.t > std::max(S.prevNow, now - 0.1) && it.t <= now) {
             S.hitAt = it.t; S.hitStr = L.drop ? 1.0f : 0.55f;
             S.kicks[S.kickI++ % 8] = {it.t, 0.8f};
             if (L.drop) {
@@ -1792,9 +1978,9 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     S.prevNow = now;
     {
         // beat values for this frame, shared by every word: the kick punch (bump, colour lean) and the drop's a/b swap
-        float rk = std::min(1.0f, g_set.react * 1.6f), du2 = (float)(now - S.dropAt);
+        float rk = g_set.react * 1.35f, du2 = (float)(now - S.dropAt);
         g_pr = !playing ? 0.0f : Clamp01(std::max(0.0f, BeatAt(now)));
-        g_swap = Restrained() || g_set.react <= 0 || du2 < 0 || du2 > 2.4f ? 0.0f : Smooth(0, 0.08f, du2) * (1 - Smooth(1.6f, 2.4f, du2)) * rk;
+        g_swap = Restrained() || g_set.react <= 0 || du2 < 0 || du2 > 2.4f ? 0.0f : Smooth(0, 0.08f, du2) * (1 - Smooth(1.6f, 2.4f, du2)) * std::min(1.0f, rk);
     }
     S.lines.erase(std::remove_if(S.lines.begin(), S.lines.end(), [&](const LineC& l) { return now - l.retireAt > 2.5; }), S.lines.end());
     S.echoes.erase(std::remove_if(S.echoes.begin(), S.echoes.end(), [&](const Echo& e) { return now - e.t0 > 1.7; }), S.echoes.end());
@@ -1816,7 +2002,7 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     }
 
     // global light: flashes and chromatic split decay quickly
-    float du = (float)(now - S.dropAt), hu = (float)(now - S.hitAt), rkf = std::min(1.0f, g_set.react * 1.6f);
+    float du = (float)(now - S.dropAt), hu = (float)(now - S.hitAt), rkf = std::min(1.0f, g_set.react * 1.35f);
     float flash = std::max(du >= 0 ? std::exp(-du * 3.5f) : 0.0f, hu >= 0 ? S.hitStr * std::exp(-hu * 7) : 0.0f) * rkf;
     flash = std::min(1.0f, flash + g_pr * 0.15f);   // the beat's own small flash
     float glitch = 0;
@@ -1826,18 +2012,29 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
 
     // ---- draw
     g_freeze = true; g_freezeT = now;
+    EmitShatter(now, dt);
     bool post = kpost::Prepare(g_text.Output());
-    kpost::TimerBegin();
     bool idle = !playing || !S.np.valid;
+    bool hasInfo = g_set.showInfo && S.np.valid && !S.np.title.empty();
+    // Skip all D2D + 10 bloom/composite passes when paused with idle clock, background and info off!
+    if (idle && !set.idleClock && g_set.background == 0 && !hasInfo) {
+        if (post) kpost::ClearOut();
+        g_freeze = false;
+        return false;
+    }
+    kpost::TimerBegin();
     if (post) {
+        // Draw the fullscreen background into the BACK layer (half-res) so FrontSrv() stays strictly sharp letters!
+        // That way ly.background > 0 never turns 100% of the screen into a solid rain/snow collider.
         g_text.SetTarget(kpost::Back());
         g_text.Begin();
+        if (g_set.background > 0) DrawBackground(sw * 0.5f, sh * 0.5f, ms);
         if (!idle) DrawBack(now);
         g_text.End();
         g_text.SetTarget(kpost::Front());
     }
     g_text.Begin();
-    DrawBackground(sw, sh, ms);
+    if (!post && g_set.background > 0) DrawBackground(sw, sh, ms);
     if (idle && set.idleClock) DrawClock(sw, sh);
     else if (!idle) {
         DrawIdle(now);
@@ -1847,6 +2044,16 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
     }
     DrawInfo(sw, sh, now);
     g_text.End();
+    bool motion = post && !idle && g_set.letterBlur > 0.01f;
+    if (motion) {
+        if (ID2D1Bitmap1* vb = kpost::Vel()) {
+            g_text.SetTarget(vb);
+            g_text.Begin();
+            for (auto& L : S.lines) for (auto& it : L.items) DrawVelItem(L, it, now);
+            g_text.End();
+            g_text.SetTarget(kpost::Front());
+        } else motion = false;
+    }
     static const bool noPost = GetEnvironmentVariableW(L"OVERCAST_NOPOST", nullptr, 0) > 0;
     if (post && !noPost) {
         kpost::Params p;
@@ -1859,7 +2066,35 @@ bool Frame(double now, float dt, int width, int height, float paperWhite, const 
         p.tear = std::min(1.0f, tear + glitch * 0.25f) * (St().chroma > 0.05f ? 1.0f : 0.5f);
         p.trail = (0.12f + 0.3f * g_hard) * Clamp01(St().glow) * std::min(1.0f, set.glow); p.trailTau = 0.1f + 0.1f * g_hard; p.dt = dt;
         p.threshold = St().threshold;   // only light above paper white blooms: white type stays crisp, hot cores and accents glow
+        p.motion = motion ? Clamp01(g_set.letterBlur) : 0;
+        p.depth = g_set.depth3d > 0.01f ? g_set.depth3d * sh * 0.022f : 0;
+        if (p.depth > 0) {
+            // small text stays flat: the song card, section labels, the translation line
+            auto addFlat = [&](float x0, float y0, float x1, float y1) {
+                if (p.flatN >= 6) return;
+                float* r = p.flat[p.flatN++]; r[0] = x0 / sw; r[1] = y0 / sh; r[2] = x1 / sw; r[3] = y1 / sh;
+            };
+            if (hasInfo) { float s = (sh / 1080.0f) * std::clamp(g_set.scale, 0.75f, 1.35f); addFlat(sw * 0.03f - 6, sh * 0.935f - 52 * s, sw * 0.03f + 340 * s, sh * 0.935f + 6); }
+            auto addGlyphBox = [&](const Glyphs& g, const Mat& m) {
+                float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+                for (int k = 0; k < 4; k++) { auto q = m.TransformPoint({k & 1 ? g.ink.right : g.ink.left, k & 2 ? g.ink.bottom : g.ink.top}); x0 = std::min(x0, q.x); x1 = std::max(x1, q.x); y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); }
+                addFlat(x0 - 4, y0 - 4, x1 + 4, y1 + 4);
+            };
+            for (auto& L : S.lines) {
+                for (auto& it : L.items) if (it.role == RLabel) { float op; addGlyphBox(it.g, GlyphM(L, it, -1, now, op)); }
+                if (!L.trans.empty()) {
+                    const Glyphs& g = G(L.trans, Face::Light);
+                    if (g.geo) {
+                        float k = std::min(L.transFs / 100, W * 0.8f / std::max(1.0f, g.w));
+                        float x = (L.bx0 + L.bx1) / 2 - (g.ink.left + g.ink.right) / 2 * k, y = L.by1 + H * 0.045f + g.h * k * 0.5f;
+                        addGlyphBox(g, Mat::Scale(k, k) * Mat::Translation(x, y) * LineM(L, now) * View(now, 1.0f));
+                    }
+                }
+            }
+            p.boltFlash = g_sky.Flash(g_sky.time); p.boltX = g_sky.strike.x;
+        }
         kpost::Run(p);
+        g_bloomLive = true;
     }
     kpost::TimerEnd();
     g_freeze = false;

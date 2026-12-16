@@ -40,9 +40,20 @@ HINTERNET OpenSession(const wchar_t* ua) {
     return h;
 }
 const wchar_t* kBrowserUA = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+std::mutex g_sessMu;
+HINTERNET g_sess = nullptr, g_browserSess = nullptr;
+std::atomic<bool> g_shuttingDown{false};
 HINTERNET Session(bool browser = false) {
-    static HINTERNET s = OpenSession(L"overcast/1.0"), b = OpenSession(kBrowserUA);
-    return browser ? b : s;
+    std::lock_guard<std::mutex> l(g_sessMu);
+    if (g_shuttingDown) return nullptr;
+    if (browser) { if (!g_browserSess) g_browserSess = OpenSession(kBrowserUA); return g_browserSess; }
+    if (!g_sess) g_sess = OpenSession(L"overcast/1.0");
+    return g_sess;
+}
+void CloseSessions() {
+    std::lock_guard<std::mutex> l(g_sessMu);
+    if (g_sess) { WinHttpCloseHandle(g_sess); g_sess = nullptr; }
+    if (g_browserSess) { WinHttpCloseHandle(g_browserSess); g_browserSess = nullptr; }
 }
 
 // when each host was last talked to (the keep-warm thread tops up connections that are about to go idle)
@@ -148,7 +159,19 @@ double JN(const json& j, const char* key) {
 
 // ---------------------------------------------------------------- text helpers
 
-std::wstring Lower(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+// Unicode-aware lowercase via Win32 invariant locale (CRT towlower only works on ASCII in the default "C" locale).
+std::wstring Lower(const std::wstring& s) {
+    if (s.empty()) return {};
+    int n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr, 0);
+    if (n <= 0) return s;
+    std::wstring o(n, 0);
+    LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.c_str(), (int)s.size(), o.data(), n, nullptr, nullptr, 0);
+    return o;
+}
+
+bool IsUniAlpha(wchar_t c) { WORD t = 0; return GetStringTypeW(CT_CTYPE1, &c, 1, &t) && (t & C1_ALPHA); }
+bool IsUniAlnum(wchar_t c) { WORD t = 0; return GetStringTypeW(CT_CTYPE1, &c, 1, &t) && (t & (C1_ALPHA | C1_DIGIT)); }
+bool IsUniSpace(wchar_t c) { WORD t = 0; return c == 0x3000 || (GetStringTypeW(CT_CTYPE1, &c, 1, &t) && (t & C1_SPACE)); }
 
 std::wstring Trim(const std::wstring& s) {
     size_t a = s.find_first_not_of(L" \t\r\n　"), b = s.find_last_not_of(L" \t\r\n　");
@@ -157,28 +180,42 @@ std::wstring Trim(const std::wstring& s) {
 
 std::wstring Collapse(const std::wstring& s) {
     std::wstring o;
-    for (wchar_t c : s) { if (iswspace(c)) { if (!o.empty() && o.back() != L' ') o += L' '; } else o += c; }
+    for (wchar_t c : s) { if (IsUniSpace(c)) { if (!o.empty() && o.back() != L' ') o += L' '; } else o += c; }
     return Trim(o);
 }
 
 std::wstring Clean(const std::wstring& s) {
-    static const std::wregex br(L"\\s*[\\(\\[【].*?[\\)\\]】]"), dash(L"\\s+[-–—]\\s+.*$");
-    return Trim(std::regex_replace(std::regex_replace(s, br, L""), dash, L""));
+    // Strip matched bracket pairs and trailing " - edition" suffixes, but never empty a title like "(Nice Dream)"
+    static const std::wregex br(L"\\s*(?:\\([^)]*\\)|\\[[^\\]]*\\]|【[^】]*】|（[^）]*）)"), dash(L"\\s+[-–—]\\s+.*$");
+    std::wstring c = Trim(std::regex_replace(std::regex_replace(s, br, L""), dash, L""));
+    if (!c.empty()) return c;
+    // Title was wrapped entirely in brackets: keep the inner words
+    static const std::wregex outer(L"^[\\(\\[【（]+|[\\)\\]】）]+$");
+    return Trim(std::regex_replace(s, outer, L""));
 }
 
 std::wstring MainArtist(const std::wstring& a) {
-    static const std::wregex sep(L",|&|、|/|\\s(?:feat|ft|featuring)\\.?\\s|\\sx\\s|\\swith\\s|\\s和\\s", std::regex::icase);
+    // Split multi-artist credits without breaking "AC/DC", "Tyler, The Creator", etc.
+    static const std::wregex sep(L"\\s*(?:feat\\.?|ft\\.?|featuring)\\s+|、|;|\\s+[x×]\\s+|\\s+with\\s+|\\s+和\\s+|\\s+/\\s+|\\s+&\\s+", std::regex::icase);
     std::wsmatch m;
-    if (std::regex_search(a, m, sep) && m.position(0) > 0) return Trim(a.substr(0, m.position(0)));
-    return Trim(a);
+    std::wstring cur = Trim(a);
+    if (std::regex_search(cur, m, sep) && m.position(0) > 0) cur = Trim(cur.substr(0, m.position(0)));
+    // Split on comma unless followed by "the " (e.g. "Tyler, The Creator")
+    size_t comma = cur.find(L',');
+    if (comma != std::wstring::npos && comma > 0) {
+        std::wstring after = Lower(Trim(cur.substr(comma + 1)));
+        if (after.rfind(L"the ", 0) != 0) cur = Trim(cur.substr(0, comma));
+    }
+    return cur;
 }
 
 bool IsCJK(wchar_t c) { return (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF); }
+bool IsHangul(wchar_t c) { return (c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F); }
 
-// Lowercase, no accents, full-width folded to ASCII, traditional Chinese folded to simplified, punctuation -> space.
-// Makes "Beyoncé" == "Beyonce", "ＡＢＣ" == "abc" and "周杰倫" == "周杰伦".
-std::wstring Norm(const std::wstring& s) {
-    std::wstring c = Clean(s);
+// Lowercase, no accents, full-width folded to ASCII, ß -> ss, traditional Chinese folded to simplified, punctuation -> space.
+// NormRaw keeps brackets and post-dash text intact (used for raw title containment and line keys).
+std::wstring NormRaw(const std::wstring& s) {
+    std::wstring c = Trim(s);
     if (c.empty()) return c;
     int n = FoldStringW(MAP_COMPOSITE | MAP_FOLDCZONE, c.c_str(), (int)c.size(), nullptr, 0);
     if (n > 0) { std::wstring f(n, 0); if (FoldStringW(MAP_COMPOSITE | MAP_FOLDCZONE, c.c_str(), (int)c.size(), f.data(), n) > 0) c = f; }
@@ -186,15 +223,23 @@ std::wstring Norm(const std::wstring& s) {
         int m = LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, c.c_str(), (int)c.size(), nullptr, 0, nullptr, nullptr, 0);
         if (m > 0) { std::wstring f(m, 0); if (LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, c.c_str(), (int)c.size(), f.data(), m, nullptr, nullptr, 0) > 0) c = f; }
     }
+    c = Lower(c);
     std::wstring o;
+    o.reserve(c.size());
     for (wchar_t ch : c) {
-        if (ch >= 0x300 && ch <= 0x36F) continue;   // combining accents left over from the fold
-        wchar_t lc = (wchar_t)towlower(ch);
-        if (lc == L'\'' || lc == L'’' || lc == L'.') continue;   // "don't" == "dont", "fred again.." == "fred again"
-        if (iswalnum(lc) || lc > 0x2E7F || (lc >= 0xC0 && lc != 0xD7 && lc != 0xF7)) o += lc;
+        if ((ch >= 0x300 && ch <= 0x36F) || ch == 0xFEFF) continue;   // combining accents & BOM
+        if (ch == L'ß') { o += L"ss"; continue; }
+        if (ch == L'\'' || ch == L'’' || ch == L'ʼ' || ch == L'.') continue;   // "don't" == "dont", "fred again.." == "fred again"
+        if (IsUniAlnum(ch) || ch > 0x2E7F) o += ch;
         else if (!o.empty() && o.back() != L' ') o += L' ';
     }
     return Trim(o);
+}
+
+std::wstring Norm(const std::wstring& s) {
+    std::wstring c = Clean(s);
+    std::wstring n = NormRaw(c);
+    return n.empty() ? NormRaw(s) : n;
 }
 
 std::vector<std::wstring> Split(const std::wstring& s) {
@@ -205,20 +250,69 @@ std::vector<std::wstring> Split(const std::wstring& s) {
     return out;
 }
 
-// similarity of two already normalised strings (same rules as the JS sim())
+// True when `needle` appears inside `hay` on token boundaries (space or string edges), so "in" never matches "into" or "winter".
+bool ContainsTokenSeq(const std::wstring& hay, const std::wstring& needle) {
+    if (needle.empty() || needle.size() > hay.size()) return false;
+    size_t pos = 0;
+    while ((pos = hay.find(needle, pos)) != std::wstring::npos) {
+        bool leftOk = pos == 0 || hay[pos - 1] == L' ' || IsCJK(hay[pos]) || IsCJK(hay[pos - 1]);
+        size_t end = pos + needle.size();
+        bool rightOk = end == hay.size() || hay[end] == L' ' || IsCJK(hay[end - 1]) || IsCJK(hay[end]);
+        if (leftOk && rightOk) return true;
+        pos++;
+    }
+    return false;
+}
+
+// Similarity of two already normalised strings.
 double SimN(const std::wstring& a, const std::wstring& b) {
     if (a.empty() || b.empty()) return 0;
-    if (a == b) return 1;
-    if (a.find(b) != std::wstring::npos || b.find(a) != std::wstring::npos) return 0.8;
+    if (a == b) return 1.0;
+    // CJK strings have no spaces: compare character bigrams (Dice coefficient) so partial matches work cleanly
+    bool cjkA = std::any_of(a.begin(), a.end(), IsCJK), cjkB = std::any_of(b.begin(), b.end(), IsCJK);
+    if (cjkA && cjkB && a.find(L' ') == std::wstring::npos && b.find(L' ') == std::wstring::npos) {
+        if (a.find(b) != std::wstring::npos || b.find(a) != std::wstring::npos) {
+            double ratio = (double)std::min(a.size(), b.size()) / (double)std::max(a.size(), b.size());
+            return 0.55 + 0.40 * ratio;
+        }
+        if (a.size() < 2 || b.size() < 2) return 0;
+        std::map<uint32_t, int> bg;
+        for (size_t i = 0; i + 1 < a.size(); i++) bg[((uint32_t)a[i] << 16) | a[i + 1]]++;
+        int inter = 0;
+        for (size_t i = 0; i + 1 < b.size(); i++) {
+            auto it = bg.find(((uint32_t)b[i] << 16) | b[i + 1]);
+            if (it != bg.end() && it->second > 0) { inter++; it->second--; }
+        }
+        return 0.85 * (2.0 * inter) / (double)(a.size() + b.size() - 2);
+    }
+    if (ContainsTokenSeq(a, b) || ContainsTokenSeq(b, a)) {
+        double ratio = (double)std::min(a.size(), b.size()) / (double)std::max(a.size(), b.size());
+        return 0.55 + 0.35 * ratio;
+    }
     auto A = Split(a), B = Split(b);
-    std::set<std::wstring> as(A.begin(), A.end());
+    std::set<std::wstring> as(A.begin(), A.end()), bs(B.begin(), B.end());
     int hit = 0;
-    for (auto& x : B) hit += as.count(x) ? 1 : 0;
-    return 0.7 * hit / (double)std::max(as.size(), B.size());
+    for (auto& x : bs) hit += as.count(x) ? 1 : 0;
+    size_t uni = as.size() + bs.size() - hit;
+    return uni ? 0.78 * hit / (double)uni : 0.0;
 }
 double Sim(const std::wstring& a, const std::wstring& b) { return SimN(Norm(a), Norm(b)); }
 
-bool Latinish(const std::wstring& n) { return !n.empty() && std::none_of(n.begin(), n.end(), [](wchar_t c) { return c > 0x2E7F; }); }
+// Dominant writing system of a normalised string: 0 Latin, 1 Cyrillic, 2 CJK/Kana, 3 Hangul, 4 Arabic/Hebrew, 5 Other.
+int ScriptClass(const std::wstring& n) {
+    int c[6] = {};
+    for (wchar_t ch : n) {
+        if ((ch >= L'a' && ch <= L'z') || (ch >= 0xC0 && ch <= 0x24F)) c[0]++;
+        else if (ch >= 0x400 && ch <= 0x4FF) c[1]++;
+        else if (IsCJK(ch)) c[2]++;
+        else if (IsHangul(ch)) c[3]++;
+        else if ((ch >= 0x590 && ch <= 0x6FF) || (ch >= 0x750 && ch <= 0x77F)) c[4]++;
+        else if (ch > 0x24F) c[5]++;
+    }
+    int best = 0;
+    for (int i = 1; i < 6; i++) if (c[i] > c[best]) best = i;
+    return c[best] > 0 ? best : -1;
+}
 
 std::wstring FmtT(double t) {
     if (t < 0) t = 0;
@@ -261,8 +355,10 @@ std::wstring DecodeEntities(const std::wstring& t) {
 // Port of the JS fixMeta: "Artist - Song (Official Video)" from YouTube & co -> title "Song", artist "Artist";
 // "- Topic" / VEVO channels; K-pop/J-pop "Artist 'Song'" / Artist「Song」. Spotify's "Song - 2004 Remaster" is left alone.
 std::pair<std::wstring, std::wstring> FixMeta(const std::wstring& title, const std::wstring& artist) {
-    static const std::wstring JUNK = L"official|lyrics?|lyric video|audio|(?:music\\s*)?video|visuali[sz]er|m/?v|hd|hq|4k|8k|prod\\.?|produced|remaster(?:ed)?|explicit|clean|slowed|sped\\s*up|reverb|nightcore|bass\\s*boosted|8d|extended|radio\\s*edit|color coded|eng sub|han/rom/eng|legendado|tradu[cç][aã]o|letra|перевод|текст|клип|премьера";
-    static const std::wregex junk(L"[\\(\\[【「『]\\s*(?:" + JUNK + L")(?![A-Za-z0-9])[^\\)\\]】」』]*[\\)\\]】」』]", std::regex::icase),
+    static const std::wstring VID_JUNK = L"official|lyrics?|lyric video|audio|(?:music\\s*)?video|visuali[sz]er|m/?v|hd|hq|4k|8k|color coded|eng sub|han/rom/eng|legendado|tradu[cç][aã]o|letra|перевод|текст|клип|премьера";
+    static const std::wstring VER_JUNK = L"prod\\.?|produced|remaster(?:ed)?|explicit|clean|slowed|sped\\s*up|reverb|nightcore|bass\\s*boosted|8d|extended|radio\\s*edit";
+    static const std::wregex vidJunk(L"[\\(\\[【「『（]\\s*(?:" + VID_JUNK + L")(?![A-Za-z0-9])[^\\)\\]】」』）]*[\\)\\]】」』）]", std::regex::icase),
+        verJunk(L"[\\(\\[【「『（]\\s*(?:" + VER_JUNK + L")(?![A-Za-z0-9])[^\\)\\]】」』）]*[\\)\\]】」』）]", std::regex::icase),
         feat(L"\\s+(?:ft\\.?|feat\\.?|featuring)\\s+[^()\\[\\]\\-–—|]+", std::regex::icase),
         with(L"[\\(\\[]\\s*(?:with|ft\\.?|feat\\.?)\\s[^\\)\\]]*[\\)\\]]", std::regex::icase),
         pipe(L"\\s+\\|\\s+.*$"), tag(L"\\s*#\\S+"),
@@ -270,9 +366,13 @@ std::pair<std::wstring, std::wstring> FixMeta(const std::wstring& title, const s
         chanRe(L"(vevo|\\s-\\s*topic|official)$", std::regex::icase), topic(L"\\s*-\\s*Topic$", std::regex::icase), vevo(L"\\s*VEVO$", std::regex::icase),
         offc(L"\\s+Official$", std::regex::icase),
         quoted(L"^(.+?)(?:\\s+['\"“‘]|\\s*[「『])(.+?)['\"”’」』]\\s*$"), dashed(L"^(.+?)\\s+[-–—_]\\s+(.+)$"),
+        editionRight(L"\\b(?:remaster(?:ed)?|edit|mix|remix|rmx|live|acoustic|unplugged|version|ver\\.?|slowed|sped\\s*up|nightcore|reverb|demo|instrumental|mono|stereo|deluxe|bonus|radio|extended|sessions?|from\\s+\"|(?:19|20)\\d{2})\\b", std::regex::icase),
         parens(L"\\s*[\\(\\[].*?[\\)\\]]\\s*"), trailDash(L"\\s*[-–—_]+\\s*$");
     std::wstring t = title;
-    t = std::regex_replace(t, junk, L"");
+    // Detect whether actual video/YouTube upload tags were present (NOT just "(feat. X)" or "(Remastered)")
+    bool vid = std::regex_search(t, vidJunk) || std::regex_search(t, pipe) || std::regex_search(t, tag) || std::regex_search(t, mv);
+    t = std::regex_replace(t, vidJunk, L"");
+    t = std::regex_replace(t, verJunk, L"");
     t = std::regex_replace(t, feat, L" ");
     t = std::regex_replace(t, with, L"");
     t = std::regex_replace(t, pipe, L"");
@@ -280,8 +380,6 @@ std::pair<std::wstring, std::wstring> FixMeta(const std::wstring& title, const s
     t = std::regex_replace(t, mv, L"");
     t = std::regex_replace(t, empty, L"");
     t = Collapse(t);
-    auto nospace = [](const std::wstring& s) { std::wstring o; for (wchar_t c : s) if (!iswspace(c)) o += c; return o; };
-    bool vid = nospace(t) != nospace(title);
     std::wstring a0 = Trim(artist);
     bool chan = a0.empty() || std::regex_search(a0, chanRe);
     std::wstring a = Trim(std::regex_replace(std::regex_replace(std::regex_replace(a0, topic, L""), vevo, L""), offc, L""));
@@ -291,9 +389,12 @@ std::pair<std::wstring, std::wstring> FixMeta(const std::wstring& title, const s
         t = Trim(q[2].str());
     } else if (std::regex_match(t, q, dashed)) {
         std::wstring L = Trim(q[1].str()), R = Trim(q[2].str());
-        if (chan || a.empty() || Sim(L, a) >= 0.8) { if (chan || a.empty()) a = L; t = R; }
-        else if (Sim(R, a) >= 0.8) t = L;
-        else if (vid) { a = L; t = R; }
+        bool rIsEdition = std::regex_search(R, editionRight);
+        if (!rIsEdition) {
+            if (chan || a.empty() || Sim(L, a) >= 0.8) { if (chan || a.empty()) a = L; t = R; }
+            else if (Sim(R, a) >= 0.8) t = L;
+            else if (vid) { a = L; t = R; }
+        }
     }
     t = Collapse(std::regex_replace(t, empty, L" "));
     a = Trim(std::regex_replace(a, trailDash, L""));
@@ -302,15 +403,25 @@ std::pair<std::wstring, std::wstring> FixMeta(const std::wstring& title, const s
 
 // ---------------------------------------------------------------- parsing
 
-struct Raw { double t; std::wstring text; std::vector<double> wt; };
+struct Raw { double t; std::wstring text; std::vector<double> wt; std::wstring tr; };   // tr: the translation or romanisation that came with the line
 
 std::vector<Raw> ParseLrc(const std::wstring& txt0) {
     std::wstring txt = DecodeEntities(txt0);
     static const std::wregex tag(L"\\[(\\d+):(\\d+(?:\\.\\d+)?)\\]"), anyTag(L"\\[[^\\]]*\\]"),
+        offsetTag(L"\\[offset\\s*:\\s*([+-]?\\d+)\\s*\\]", std::regex::icase),
         wtag(L"<(\\d+):(\\d+(?:\\.\\d+)?)>([^<]*)"), hasW(L"<\\d+:\\d+(?:\\.\\d+)?>"),
-        // credit lines (lyricist, composer, producer ...) in Chinese, Japanese, English, Arabic and Hebrew
-        credit(L"^(作词|作詞|作曲|编曲|編曲|词|詞|曲|填词|制作|監製|监制|混音|母带|和声|合声|和音|吉他|贝斯|鼓|录音|弦乐|出品|发行|统筹|企划|producer|produced by|composer|composed by|lyricist|lyrics by|lyrics|written by|arrange|arranged by|mix|mixed by|master|كلمات|ألحان|الحان|توزيع|غناء|مكساج|ماستر|מילים|לחן|עיבוד)[^:：]{0,14}[:：]", std::regex::icase),
-        notice(L"著作权|未经.{0,8}许可|享有本|版权所有");
+        // credit lines (lyricist, composer, producer ...) in Chinese, Japanese, Korean, Russian, English, Arabic, Hebrew
+        credit(L"^(作词|作詞|作曲|编曲|編曲|词|詞|曲|填词|制作|監製|监制|混音|母带|和声|合声|和音|吉他|贝斯|鼓|录音|弦乐|出品|发行|统筹|企划|演唱|歌手|작사|작곡|편곡|слова|музыка|текст|producer|produced by|composer|composed by|lyricist|lyrics by|lyrics|written by|arrange|arranged by|mix|mixed by|master|vocal|كلمات|ألحان|الحان|توزيع|غناء|مكساج|ماستر|מילים|לחן|עיבוד)[^:：]{0,14}[:：]", std::regex::icase),
+        notice(L"著作权|未经.{0,8}许可|享有本|版权所有|纯音乐[，,。\\s]*请欣赏|此歌曲为没有填词的纯音乐|腾讯音乐|网易云音乐"),
+        secHdr(L"^[\\[\\(【](?:verse|chorus|pre-?chorus|bridge|intro|outro|hook|refrain|interlude|instrumental|solo|break|couplet|припев|куплет|интро|аутро)[^\\]\\)】]{0,24}[\\]\\)】]$", std::regex::icase);
+    double offsetSec = 0;
+    {
+        std::wsmatch om;
+        if (std::regex_search(txt, om, offsetTag)) {
+            double ms = _wtof(om[1].str().c_str());
+            if (std::isfinite(ms) && std::fabs(ms) <= 30000.0) offsetSec = ms / 1000.0;   // LRC spec: +offset shifts lyrics earlier -> subtract, or standard players subtract offset
+        }
+    }
     std::vector<Raw> out;
     std::wstringstream ss(txt);
     std::wstring raw;
@@ -319,27 +430,39 @@ std::vector<Raw> ParseLrc(const std::wstring& txt0) {
         if (raw.find(L'[') == std::wstring::npos) continue;
         std::vector<double> times;
         for (std::wsregex_iterator it(raw.begin(), raw.end(), tag), end; it != end; ++it)
-            times.push_back(_wtof((*it)[1].str().c_str()) * 60 + _wtof((*it)[2].str().c_str()));
+            times.push_back(std::max(0.0, _wtof((*it)[1].str().c_str()) * 60 + _wtof((*it)[2].str().c_str()) - offsetSec));
         if (times.empty()) continue;
         std::wstring body = std::regex_replace(raw, anyTag, L"");
         std::vector<double> wt;
         if (body.find(L'<') != std::wstring::npos && std::regex_search(body, hasW)) {
             std::wstring words;
             for (std::wsregex_iterator it(body.begin(), body.end(), wtag), end; it != end; ++it) {
-                double t = _wtof((*it)[1].str().c_str()) * 60 + _wtof((*it)[2].str().c_str());
-                for (auto& w : Split((*it)[3].str())) { if (!words.empty()) words += L' '; words += w; wt.push_back(t); }
+                double t = std::max(0.0, _wtof((*it)[1].str().c_str()) * 60 + _wtof((*it)[2].str().c_str()) - offsetSec);
+                std::wstring piece = (*it)[3].str();
+                for (auto& w : Tokenize(piece)) { if (!words.empty()) words += L' '; words += w; wt.push_back(t); }
             }
             body = words;
         }
         std::wstring text = Trim(body);
-        if (std::regex_search(text, credit) || std::regex_search(text, notice)) continue;
-        for (double t : times) out.push_back({t, text, wt});
+        if (std::regex_search(text, credit) || std::regex_search(text, notice) || std::regex_match(text, secHdr)) continue;
+        for (size_t k = 0; k < times.size(); k++) {
+            double t = times[k];
+            if (k == 0 || wt.empty()) {
+                out.push_back({t, text, wt});
+            } else {
+                // Shift enhanced word timestamps relative to the repeated line timestamp
+                double dt = t - times[0];
+                std::vector<double> shifted = wt;
+                for (double& x : shifted) x = std::max(0.0, x + dt);
+                out.push_back({t, text, std::move(shifted)});
+            }
+        }
     }
     std::stable_sort(out.begin(), out.end(), [](const Raw& a, const Raw& b) { return a.t < b.t; });
     return out;
 }
 
-// word-timed line formats -> enhanced LRC (syllable pieces glue into words until a space)
+// word-timed line formats -> enhanced LRC (syllable pieces glue into words until a space or CJK boundary)
 std::wstring WordsToLrc(double lineT, const std::vector<std::pair<double, std::wstring>>& pieces) {
     std::wstring o = L"[" + FmtT(lineT) + L"]", cur;
     double ct = -1;
@@ -347,7 +470,15 @@ std::wstring WordsToLrc(double lineT, const std::vector<std::pair<double, std::w
     auto flush = [&]() { if (!cur.empty()) { o += (first ? L"<" : L" <") + FmtT(ct) + L">" + cur; first = false; cur.clear(); ct = -1; } };
     for (auto& [t, text] : pieces) {
         for (wchar_t c : text) {
-            if (iswspace(c)) { flush(); continue; }
+            if (IsUniSpace(c)) { flush(); continue; }
+            if (IsCJK(c)) {
+                if (!cur.empty() && (!IsCJK(cur.back()) || cur.size() >= 2)) flush();
+                if (ct < 0) ct = t;
+                cur += c;
+                if (cur.size() >= 2) flush();
+                continue;
+            }
+            if (!cur.empty() && IsCJK(cur.back())) flush();
             if (ct < 0) ct = t;
             cur += c;
         }
@@ -357,7 +488,7 @@ std::wstring WordsToLrc(double lineT, const std::vector<std::pair<double, std::w
 }
 
 std::wstring YrcToLrc(const std::wstring& y) {   // NetEase: [lineMs,durMs](wordMs,durMs,0)word
-    static const std::wregex line(L"^\\[(\\d+),(\\d+)\\](.*)$"), w(L"\\((\\d+),(\\d+),\\d+\\)([^(]*)");
+    static const std::wregex line(L"^\\[(\\d+),(\\d+)\\](.*)$"), w(L"\\((\\d+),(\\d+),\\d+\\)");
     std::wstring out;
     std::wstringstream ss(y);
     std::wstring l;
@@ -367,8 +498,15 @@ std::wstring YrcToLrc(const std::wstring& y) {   // NetEase: [lineMs,durMs](word
         if (!std::regex_match(l, m, line)) continue;
         std::vector<std::pair<double, std::wstring>> pieces;
         std::wstring rest = m[3].str();
+        // Scan tag-to-tag so parenthesised text like "(ooh)" inside a word isn't truncated
+        std::vector<std::pair<size_t, std::pair<size_t, double>>> tags;
         for (std::wsregex_iterator it(rest.begin(), rest.end(), w), end; it != end; ++it)
-            pieces.push_back({_wtof((*it)[1].str().c_str()) / 1000, (*it)[3].str()});
+            tags.push_back({(size_t)it->position(), {(size_t)(it->position() + it->length()), _wtof((*it)[1].str().c_str()) / 1000.0}});
+        for (size_t i = 0; i < tags.size(); i++) {
+            size_t a = tags[i].second.first;
+            size_t b = (i + 1 < tags.size()) ? tags[i + 1].first : rest.size();
+            pieces.push_back({tags[i].second.second, rest.substr(a, b - a)});
+        }
         if (!pieces.empty()) out += WordsToLrc(_wtof(m[1].str().c_str()) / 1000, pieces) + L"\n";
     }
     return out;
@@ -408,7 +546,7 @@ std::wstring LyricsfileToLrc(const std::wstring& y) {
                 if (v[i] == L'\\' && i + 2 < v.size()) {
                     wchar_t n = v[++i];
                     if (n == L'n' || n == L't') o += L' ';
-                    else if (n == L'u' && i + 4 < v.size()) { o += (wchar_t)wcstol(v.substr(i + 1, 4).c_str(), nullptr, 16); i += 4; }
+                    else if (n == L'u' && i + 5 < v.size()) { o += (wchar_t)wcstol(v.substr(i + 1, 4).c_str(), nullptr, 16); i += 4; }
                     else o += n;
                 } else o += v[i];
             }
@@ -420,6 +558,7 @@ std::wstring LyricsfileToLrc(const std::wstring& y) {
     bool inL = false;
     int base = -1;
     W* cw = nullptr;
+    int wordInd = -1;   // indent of the word list items: deeper keys belong to the word, keys back at line level to the line
     size_t pos = 0;
     while (pos < y.size()) {
         size_t nl = y.find(L'\n', pos);
@@ -428,29 +567,34 @@ std::wstring LyricsfileToLrc(const std::wstring& y) {
         pos = nl + 1;
         if (!raw.empty() && raw.back() == L'\r') raw.remove_suffix(1);
         if (!inL) { if (raw.rfind(L"lines", 0) == 0 && raw.find(L':') != std::wstring_view::npos) inL = true; continue; }
-        if (!raw.empty() && (iswalpha(raw[0]) || raw[0] == L'_')) break;
+        if (!raw.empty() && (IsUniAlpha(raw[0]) || raw[0] == L'_')) break;
         size_t ind = 0;
         while (ind < raw.size() && (raw[ind] == L' ' || raw[ind] == L'\t')) ind++;
         std::wstring_view r = raw.substr(ind);
+        bool wordItem = false;
         if (r.size() > 2 && r[0] == L'-' && (r[1] == L' ' || r[1] == L'\t')) {
+            if (base < 0) base = (int)ind;
+            if ((int)ind == base) { lines.push_back({}); cw = nullptr; wordInd = -1; }
+            else if (!lines.empty()) { lines.back().w.push_back({}); cw = &lines.back().w.back(); wordItem = true; if (wordInd < 0) wordInd = (int)ind; }
             size_t k = 1;
             while (k < r.size() && (r[k] == L' ' || r[k] == L'\t')) k++;
-            if (r.substr(k, 5) == L"text:") {
-                std::wstring v(r.substr(k + 5));
-                if (!v.empty() && v[0] == L' ') v.erase(0, 1);
-                if (base < 0) base = (int)ind;
-                if ((int)ind == base) { lines.push_back({unq(v)}); cw = nullptr; }
-                else if (!lines.empty()) { lines.back().w.push_back({unq(v)}); cw = &lines.back().w.back(); }
-                continue;
-            }
+            r = r.substr(k);
+        }
+        if (lines.empty()) continue;
+        if (r.rfind(L"text:", 0) == 0) {
+            std::wstring v(r.substr(5));
+            if (!v.empty() && v[0] == L' ') v.erase(0, 1);
+            if (cw && (wordItem || (int)ind > wordInd)) cw->text = unq(v);
+            else lines.back().text = unq(v);
+            continue;
         }
         bool st = r.rfind(L"start_ms:", 0) == 0, en = r.rfind(L"end_ms:", 0) == 0;
-        if ((st || en) && !lines.empty()) {
+        if (st || en) {
             std::wstring num(r.substr(st ? 9 : 7));
             num = Trim(num);
             if (num.empty() || !iswdigit(num[0])) continue;
             double v = _wtof(num.c_str()) / 1000;
-            if (cw && (int)ind > base + 2) { if (st) cw->t = v; }
+            if (cw && (wordItem || (int)ind > wordInd)) { if (st) cw->t = v; }
             else if (st) lines.back().t = v;
             else lines.back().e = v;
         }
@@ -477,10 +621,10 @@ int Syllables(const std::wstring& s) {
     static const std::wstring vowels = L"aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœаеёиоуыэюяіїє";
     int n = 0, words = 0;
     bool inV = false, inW = false;
-    for (wchar_t c0 : s) {
-        wchar_t c = (wchar_t)towlower(c0);
-        if (IsCJK(c) || (c >= 0xAC00 && c <= 0xD7AF)) { n++; inV = false; inW = false; continue; }
-        bool letter = iswalpha(c) != 0 || c == L'\'';
+    std::wstring low = Lower(s);
+    for (wchar_t c : low) {
+        if (IsCJK(c) || IsHangul(c)) { n++; inV = false; inW = false; continue; }
+        bool letter = IsUniAlpha(c) || c == L'\'';
         if (letter && !inW) words++;
         inW = letter;
         bool v = vowels.find(c) != std::wstring::npos;
@@ -527,18 +671,19 @@ std::wstring EstimateLrc(const std::wstring& plain, double dur) {
 // "Song - Slowed", "Song (Sped Up)", "Song - 2019 Edit", "Song (Hardtekk Remix)": the marker sits in a bracket or after
 // a " - ". Norm()/Clean() cut exactly that part off BOTH sides when titles are compared (so "Song - Slowed" == "Song"),
 // which is why the marker is read separately, from the raw titles. Remasters / album versions are deliberately no marker.
-enum { ArrRemix = 1, ArrEdit = 2, ArrLive = 4, ArrCover = 8, ArrExt = 16, ArrInst = 32 };
+enum { ArrRemix = 1, ArrEdit = 2, ArrLive = 4, ArrCover = 8, ArrExt = 16, ArrInst = 32, ArrAcoustic = 64 };
 struct Ver { int speed = 0; int arr = 0; };   // speed: -1 slower / +1 faster than the original; arr: arrangement bits
 
 Ver VersionOf(const std::wstring& title) {
     static const std::wregex br(L"[\\(\\[【（]([^\\)\\]】）]*)[\\)\\]】）]"), dash(L"\\s[-–—]\\s"),
-        orig(L"original\\s+(?:mix|version|edit)"),
+        nonRemix(L"(?:original|album|stereo|mono|atmos|dolby|(?:19|20)\\d{2})\\s+(?:mix|version|edit|remaster(?:ed)?)"),
         down(L"\\b(?:slowed|day\\s*core)\\b|降速|慢速|减速|降调"),   // not "slow down": that is a song title
         up(L"\\b(?:sped[\\s\\-]*up|speed(?:ed)?[\\s\\-]*up|speedup|night\\s*core(?:d)?)\\b|加速|升调"),
         weak(L"(?:\\s|[+&]|and|n|version|ver|reverb(?:ed)?|slow(?:er)?|fast(?:er)?)+"),   // a segment made only of such words ("Slow + Reverb")
         remix(L"\\b(?:remix|rmx|rework(?:ed)?|bootleg|mashup|vip|flip|mix|dub|refix)\\b|混音"),
         edit(L"\\bedit\\b|re-?edit|\\bradio\\b|single version|short version"),
-        live(L"\\blive\\b|unplugged|acoustic|\\bsessions?\\b|in concert|演唱会|现场"),
+        live(L"\\blive\\b|\\bsessions?\\b|in concert|演唱会|现场"),
+        acoustic(L"\\bacoustic\\b|\\bunplugged\\b|piano version|stripped"),
         cover(L"\\bcover\\b|翻唱"), ext(L"\\bextended\\b|long version"), inst(L"\\binstrumental\\b|karaoke|伴奏");
     std::vector<std::wstring> seg;
     for (std::wsregex_iterator it(title.begin(), title.end(), br), end; it != end; ++it) seg.push_back(Lower((*it)[1].str()));
@@ -546,17 +691,21 @@ Ver VersionOf(const std::wstring& title) {
     bool first = true;
     for (std::wsregex_token_iterator ti(rest.begin(), rest.end(), dash, -1), te; ti != te; ++ti) { if (!first) seg.push_back(Lower(ti->str())); first = false; }
     Ver v;
-    // "Song Slowed Down", "Song Nightcore", "Song // slowed + reverb": the unmistakable words count wherever they stand
-    { std::wstring all = Lower(title); if (std::regex_search(all, down)) v.speed = -1; else if (std::regex_search(all, up)) v.speed = 1; }
+    // "Song Slowed Down", "Song Nightcore": only match outside brackets/dash if actual non-speed title words remain
+    {
+        std::wstring all = Lower(title);
+        if (std::regex_search(all, down) && !Trim(std::regex_replace(all, down, L"")).empty()) v.speed = -1;
+        else if (std::regex_search(all, up) && !Trim(std::regex_replace(all, up, L"")).empty()) v.speed = 1;
+    }
     for (auto s : seg) {
-        s = std::regex_replace(s, orig, L"");
+        s = std::regex_replace(s, nonRemix, L"");
         if (std::regex_search(s, down)) v.speed = -1;
         else if (std::regex_search(s, up)) v.speed = 1;
         else if (std::regex_match(s, weak) && (s.find(L"slow") != std::wstring::npos || s.find(L"fast") != std::wstring::npos)) v.speed = s.find(L"slow") != std::wstring::npos ? -1 : 1;
-        // "Fast Car" is a title, "Song - Fast" is a version: only whole-segment matches count for the plain words above
         if (std::regex_search(s, remix)) v.arr |= ArrRemix;
         if (std::regex_search(s, edit)) v.arr |= ArrEdit;
         if (std::regex_search(s, live)) v.arr |= ArrLive;
+        if (std::regex_search(s, acoustic)) v.arr |= ArrAcoustic;
         if (std::regex_search(s, cover)) v.arr |= ArrCover;
         if (std::regex_search(s, ext)) v.arr |= ArrExt;
         if (std::regex_search(s, inst)) v.arr |= ArrInst;
@@ -564,15 +713,26 @@ Ver VersionOf(const std::wstring& title) {
     return v;
 }
 
+bool IsKaraokeOrTributeArtist(const std::wstring& artist) {
+    if (artist.empty()) return false;
+    static const std::wregex re(L"\\b(?:karaoke|tribute|lullaby|lullabies|8-?bit|music\\s*box|string\\s*quartet|cover\\s*band|made\\s*famous\\s*by|originally\\s*performed\\s*by|piano\\s*tribute|backing\\s*tracks?|sing\\s*along)\\b|翻唱|伴奏", std::regex::icase);
+    return std::regex_search(artist, re);
+}
+
+bool HasLrcTimestamp(const std::wstring& s) {
+    static const std::wregex re(L"\\[\\d+:\\d{2}");
+    return std::regex_search(s, re);
+}
+
 // ---------------------------------------------------------------- candidates
 
 struct Cand {
-    std::wstring src, title, artist, lrc, lf, plain;   // lf: LRCLIB lyricsfile, turned into word timing in Prep
-    std::wstring nt, na;            // normalised title / artist
+    std::wstring src, title, artist, album, lrc, lf, plain;   // lf: LRCLIB lyricsfile, turned into word timing in Prep
+    std::wstring nt, na, naFull, nAlbum;                      // normalised title / main artist / full artist / album
     Ver ver;                        // version marker in the entry's own title (slowed, remix, ...)
     double dur = 0;
     int prio = 0;                   // source preference on ties: lrclib, netease, kugou, qq
-    bool word = false, instrumental = false;
+    bool word = false, instrumental = false, unverifiedMeta = false;
     std::vector<Raw> raw;
     double lastT = 0;
     bool even = false;              // machine-even line spacing: an auto-generated decoy
@@ -582,10 +742,11 @@ using CandP = std::shared_ptr<Cand>;
 struct Job {
     uint32_t track = 0;
     std::wstring title, artist, album, rawTitle, rawArtist;   // title/artist after FixMeta
-    std::wstring nt, na, nraw, ntRaw;                         // normalised
+    std::wstring nt, na, naFull, nAlbum, nraw, ntRaw;         // normalised
     Ver ver;                                                  // version marker in the player's title
     bool video = false;                                       // a music-video title: runs longer than the song
     bool lateDur = false;                                     // test hook: the duration is delivered late on purpose
+    int titleScript = -1;                                     // dominant script of player title/artist (breaks 50/50 bilingual ties)
     std::atomic<double> dur{0};
     std::mutex mu;
     std::condition_variable cv;
@@ -598,47 +759,55 @@ struct Job {
     double t0 = 0;
 };
 
-double DurTerm(double qd, double cd) {
+double DurTerm(double qd, double cd, bool video) {
     if (qd <= 0 || cd <= 0) return 0;
     double d = std::fabs(cd - qd);
-    // a music video runs longer than the song (intro, skit, outro): don't punish that like a wrong song
-    bool mv = qd > cd && qd - cd < 100;
+    // Only true music videos get long intro/skit/outro leniency
+    bool mv = video && qd > cd && qd - cd < 100;
     return d < 2 ? 1.5 : d < 5 ? 0.8 : d < 15 ? 0 : mv ? -0.3 : -1.5;
 }
 
-double ScoreOne(const Cand& c, const std::wstring& qt, const std::wstring& qa, const std::wstring& nraw, double dur) {
+double ScoreOne(const Cand& c, const std::wstring& qt, const std::wstring& qa, const std::wstring& qaFull, const std::wstring& nraw, double dur, bool video) {
     double st = SimN(c.nt, qt);
-    double sa = qa.empty() ? 0 : SimN(c.na, qa);
-    // a re-upload or fan channel: the real artist is often only in the video title
-    double inT = c.na.size() > 1 && nraw.find(c.na) != std::wstring::npos ? 0.9 : 0;
-    // the same artist written in another script ("Jay Chou" / "周杰伦"): partial credit when the title matches
-    if (!qa.empty() && !c.na.empty() && Latinish(c.na) != Latinish(qa) && st >= 0.8) sa = std::max(sa, 0.6);
-    double s = st * 3 + std::max(sa, inT) * 2 + DurTerm(dur, c.dur);   // (DurTerm is only the ranking hint; whether the timing really fits is Fits())
-    // an artist was given and nothing about this one matches: a same-titled song by someone else, even if the
-    // duration happens to fit (title + duration alone would pass the threshold)
-    if (!qa.empty() && std::max(sa, inT) <= 0) s -= 1.5;
+    // Hard title floor: a different song by the same artist can never pass just because artist + duration match
+    double minTitle = qa.empty() ? 0.80 : 0.45;
+    if (st < minTitle) return -10.0;
+    double sa = qa.empty() ? 0 : std::max(SimN(c.na, qa), qaFull.empty() ? 0 : SimN(c.naFull, qaFull));
+    // Re-upload or fan channel: the real artist is often only in the video title (token-boundary check on NormRaw!)
+    double inT = c.na.size() > 1 && ContainsTokenSeq(nraw, c.na) ? 0.9 : 0;
+    // Same artist written in another script ("Jay Chou" / "周杰伦", "Kino" / "Кино"): partial credit when the title matches
+    int scC = ScriptClass(c.na), scQ = ScriptClass(qa);
+    if (!qa.empty() && !c.na.empty() && scC >= 0 && scQ >= 0 && scC != scQ && st >= 0.8) sa = std::max(sa, 0.6);
+    double am = std::max(sa, inT);
+    double s = st * 3.0 + am * 2.0 + DurTerm(dur, c.dur, video);
+    // Continuous wrong-artist penalty when an artist was given and this candidate does not match it
+    if (!qa.empty() && am < 0.40) s -= (0.40 - am) / 0.40 * 2.2;
     return s;
 }
 
-// The titles compare equal with their markers cut off, so the markers decide between "Song" and "Song - Slowed":
-// an entry with the track's own marker is the right one, an entry with another speed marker (or an arrangement the
-// track does not name) is the wrong recording. An entry WITHOUT a marker is neutral: it is the original that case A
-// (uniform speed change) scales, and what a plain track wants.
-double VerTerm(const Cand& c, const Job& j) {
+// The titles compare equal with their markers cut off, so the markers decide between "Song" and "Song - Slowed".
+double VerTerm(const Cand& c, const Job& j, double baseScore) {
     double t = 0;
-    if (c.ver.speed) t += c.ver.speed == j.ver.speed ? 0.8 : -2.5;
-    if (c.ver.arr) t += (c.ver.arr & j.ver.arr) ? 0.8 : -1.2;
+    bool identityOk = baseScore >= 2.4;   // positive version bonuses cannot rescue a wrong song
+    if (c.ver.speed) t += c.ver.speed == j.ver.speed ? (identityOk ? 0.8 : 0.0) : -2.5;
+    if (c.ver.arr) t += (c.ver.arr & j.ver.arr) ? (identityOk ? 0.8 : 0.0) : -1.2;
+    // Penalise karaoke / tribute / cover-band artists unless the user explicitly asked for a cover or karaoke
+    if (!(j.ver.arr & (ArrCover | ArrInst)) && IsKaraokeOrTributeArtist(c.artist)) t -= 2.5;
+    // Album tie-breaker when both sides report an album
+    if (identityOk && !j.nAlbum.empty() && !c.nAlbum.empty() && SimN(c.nAlbum, j.nAlbum) >= 0.7) t += 0.35;
     return t;
 }
 
-double Score(const Cand& c, const Job& j, double dur) {
-    double s = ScoreOne(c, j.nt, j.na, j.nraw, dur);
-    if (j.ntRaw != j.nt) s = std::max(s, ScoreOne(c, j.ntRaw, Norm(MainArtist(j.rawArtist)), j.nraw, dur) - 0.2);
-    if (!j.na.empty()) s = std::max(s, ScoreOne(c, j.na, j.nt, j.nraw, dur) - 0.3);   // player swapped artist and title
-    return s + VerTerm(c, j);
-}
-
 double Threshold(const Job& j) { return j.na.empty() ? 2.9 : 3.2; }   // title-only: an exact title is all we can check
+
+double Score(const Cand& c, const Job& j, double dur) {
+    double s = ScoreOne(c, j.nt, j.na, j.naFull, j.nraw, dur, j.video);
+    if (j.ntRaw != j.nt) s = std::max(s, ScoreOne(c, j.ntRaw, Norm(MainArtist(j.rawArtist)), NormRaw(j.rawArtist), j.nraw, dur, j.video) - 0.2);
+    if (!j.na.empty()) s = std::max(s, ScoreOne(c, j.na, j.nt, j.nt, j.nraw, dur, j.video) - 0.3);   // player swapped artist and title
+    // Unverified metadata (lyrics.ovh echoes query strings back): cap below verified matches like Genius/LRCLIB
+    if (c.unverifiedMeta) s = std::min(s, Threshold(j) + 0.4);
+    return s + VerTerm(c, j, s);
+}
 
 // parse once, in the provider's thread, so the coordinator only sorts
 void Prep(Cand& c, const Job& j) {
@@ -667,11 +836,22 @@ void Prep(Cand& c, const Job& j) {
 
 double Penalty(const Cand& c, double dur) {
     if (c.raw.size() < 4) return 0;
-    return (dur > 0 && c.lastT > dur + 3 ? 2 : 0) + (c.even ? 2.5 : 0);
+    double p = (dur > 0 && c.lastT > dur + 3 ? 2.0 : 0.0) + (c.even ? 2.5 : 0.0);
+    // Truncated / 30-second preview LRC (very few lines ending before 45% of a normal-length song)
+    if (dur > 60 && c.lastT > 0 && c.lastT < dur * 0.45 && c.raw.size() < 15) p += 2.5;
+    return p;
+}
+
+void NormCand(Cand& c) {
+    c.nt = Norm(c.title);
+    c.na = Norm(MainArtist(c.artist));
+    c.naFull = NormRaw(c.artist);
+    c.nAlbum = Norm(c.album);
+    c.ver = VersionOf(c.title);
 }
 
 void AddCand(Job& j, Cand c) {
-    c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
+    NormCand(c);
     // could it pass at all, even with a perfect duration? if not, skip the parsing
     if (Score(c, j, 0) + 1.5 <= Threshold(j)) return;
     Prep(c, j);
@@ -683,7 +863,7 @@ void AddCand(Job& j, Cand c) {
 }
 
 void AddPlain(Job& j, Cand c) {
-    c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
+    NormCand(c);
     if (Score(c, j, 0) + 1.5 <= Threshold(j)) return;
     std::lock_guard<std::mutex> l(j.mu);
     j.plains.push_back(std::make_shared<Cand>(std::move(c)));
@@ -702,12 +882,12 @@ void AddLrclib(Job& j, const json& x) {
     }
     Cand c;
     c.src = L"lrclib"; c.prio = 0;
-    c.title = J(x, "trackName"); c.artist = J(x, "artistName"); c.dur = JN(x, "duration");
+    c.title = J(x, "trackName"); c.artist = J(x, "artistName"); c.album = J(x, "albumName"); c.dur = JN(x, "duration");
     if (x.contains("syncedLyrics") && x["syncedLyrics"].is_string()) {
         c.lrc = Widen(x["syncedLyrics"].get<std::string>());
         if (x.contains("lyricsfile") && x["lyricsfile"].is_string()) c.lf = Widen(x["lyricsfile"].get<std::string>());
         AddCand(j, std::move(c));
-    } else if (x.value("instrumental", false)) {
+    } else if (x.contains("instrumental") && x["instrumental"].is_boolean() && x["instrumental"].get<bool>()) {
         c.instrumental = true; AddPlain(j, std::move(c));
     } else if (x.contains("plainLyrics") && x["plainLyrics"].is_string()) {
         c.plain = Widen(x["plainLyrics"].get<std::string>()); AddPlain(j, std::move(c));
@@ -734,13 +914,17 @@ std::vector<std::wstring> LrclibPaths(const Job& j) {
     auto get = [&](const std::wstring& t, const std::wstring& a) { return L"get?track_name=" + Enc(t) + L"&artist_name=" + Enc(a); };
     if (!ma.empty()) {
         p.push_back(get(ct, ma));   // exact lookup: one small record, usually the fastest answer of all
-        if (j.title != ct || j.artist != ma) p.push_back(get(j.title, j.artist) + (j.album.empty() ? L"" : L"&album_name=" + Enc(j.album)));
+        // Keep exact lookup independent of album_name (a single/deluxe album mismatch would otherwise 404)
+        if (j.title != ct || j.artist != ma) p.push_back(get(j.title, j.artist));
         // free-text search matches any field, so it also catches swapped artist/title and spelling variants
         p.push_back(L"search?q=" + Enc(ct + L" " + ma));
         // an altered version has its own entries ("Song - Slowed"): the plain queries above find the original's family
         if (j.ver.speed || j.ver.arr) {
             std::wstring w = j.ver.speed < 0 ? L" slowed" : j.ver.speed > 0 ? L" sped up" : L"";
-            if (j.ver.arr & ArrRemix) w += L" remix"; else if (j.ver.arr & ArrEdit) w += L" edit"; else if (j.ver.arr & ArrLive) w += L" live";
+            if (j.ver.arr & ArrRemix) w += L" remix";
+            else if (j.ver.arr & ArrEdit) w += L" edit";
+            else if (j.ver.arr & ArrAcoustic) w += L" acoustic";
+            else if (j.ver.arr & ArrLive) w += L" live";
             p.push_back(L"search?q=" + Enc(ct + w + L" " + ma));
         }
     } else {
@@ -752,13 +936,17 @@ std::vector<std::wstring> LrclibPaths(const Job& j) {
 void ProvNetease(Job& j) {
     std::wstring q = Clean(j.title) + L" " + MainArtist(j.artist);
     auto r = ParseJson(HttpGet(L"https://music.163.com/api/search/get?type=1&limit=6&s=" + Enc(Trim(q)), 6000, L"https://music.163.com/"));
-    if (!r.is_object() || !r.contains("result") || !r["result"].is_object() || !r["result"].contains("songs")) return;
+    if (!r.is_object() || !r.contains("result") || !r["result"].is_object() || !r["result"].contains("songs") || !r["result"]["songs"].is_array()) return;
     std::vector<std::pair<double, std::pair<Cand, long long>>> songs;
     for (auto& s : r["result"]["songs"]) {
+        if (!s.is_object()) continue;
         Cand c; c.src = L"netease"; c.prio = 1; c.title = J(s, "name"); c.dur = JN(s, "duration") / 1000;
-        if (s.contains("artists")) for (auto& a : s["artists"]) { if (!c.artist.empty()) c.artist += L", "; c.artist += J(a, "name"); }
-        c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
-        songs.push_back({Score(c, j, j.dur), {c, s.value("id", 0LL)}});
+        if (s.contains("album") && s["album"].is_object()) c.album = J(s["album"], "name");
+        if (s.contains("artists") && s["artists"].is_array())
+            for (auto& a : s["artists"]) { if (!c.artist.empty()) c.artist += L", "; c.artist += J(a, "name"); }
+        NormCand(c);
+        long long id = s.contains("id") && s["id"].is_number_integer() ? s["id"].get<long long>() : 0;
+        if (id > 0) songs.push_back({Score(c, j, j.dur), {c, id}});
     }
     std::stable_sort(songs.begin(), songs.end(), [](auto& a, auto& b) { return a.first > b.first; });
     std::vector<std::thread> th;
@@ -775,7 +963,7 @@ void ProvNetease(Job& j) {
             }
             if (l.contains("lrc") && l["lrc"].is_object() && l["lrc"].contains("lyric") && l["lrc"]["lyric"].is_string()) {
                 c.lrc = Widen(l["lrc"]["lyric"].get<std::string>());
-                if (c.lrc.find(L"[0") != std::wstring::npos) AddCand(j, c);
+                if (HasLrcTimestamp(c.lrc)) AddCand(j, c);
             }
         });
     }
@@ -798,16 +986,19 @@ std::string B64(const std::string& in) {
 void ProvKugou(Job& j) {
     wchar_t d[32]; swprintf_s(d, L"%d", (int)std::lround(j.dur * 1000));
     std::wstring kw = MainArtist(j.artist).empty() ? Clean(j.title) : MainArtist(j.artist) + L" - " + Clean(j.title);
-    auto r = ParseJson(HttpGet(L"https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash=&keyword=" + Enc(kw) + (j.dur > 0 ? std::wstring(L"&duration=") + d : L""), 6000));
+    // Omit &duration= on speed-changed tracks so Kugou can still return the original recording for stretching
+    bool sendDur = j.dur > 0 && j.ver.speed == 0;
+    auto r = ParseJson(HttpGet(L"https://lyrics.kugou.com/search?ver=1&man=yes&client=pc&hash=&keyword=" + Enc(kw) + (sendDur ? std::wstring(L"&duration=") + d : L""), 6000));
     if (!r.is_object() || !r.contains("candidates") || !r["candidates"].is_array()) return;
     struct K { Cand c; std::wstring id, key; double score; };
     std::vector<K> cs;
     for (auto& x : r["candidates"]) {
+        if (!x.is_object()) continue;
         K k;
         k.c.src = L"kugou"; k.c.prio = 2; k.c.title = J(x, "song"); k.c.artist = J(x, "singer"); k.c.dur = JN(x, "duration") / 1000;
         k.id = J(x, "id"); k.key = J(x, "accesskey");
         if (k.id.empty() || k.key.empty()) continue;
-        k.c.nt = Norm(k.c.title); k.c.na = Norm(k.c.artist); k.c.ver = VersionOf(k.c.title);
+        NormCand(k.c);
         k.score = Score(k.c, j, j.dur);
         cs.push_back(k);
     }
@@ -822,19 +1013,23 @@ void ProvKugou(Job& j) {
             if (!dj.is_object() || !dj.contains("content") || !dj["content"].is_string()) return;
             std::string bin = B64(dj["content"].get<std::string>());
             std::wstring txt;
-            if (dj.value("contenttype", 0) == 2) txt = Widen(bin);
-            else if (bin.size() > 4) {
+            int ctype = dj.contains("contenttype") && dj["contenttype"].is_number_integer() ? dj["contenttype"].get<int>() : 0;
+            if (ctype == 2) txt = Widen(bin);
+            else if (bin.size() > 4 && bin.compare(0, 4, "krc1") == 0) {
                 std::string x(bin.begin() + 4, bin.end());
                 for (size_t n = 0; n < x.size(); n++) x[n] = (char)((unsigned char)x[n] ^ key[n % 16]);
                 size_t outLen = 0;
                 void* p = tinfl_decompress_mem_to_heap(x.data(), x.size(), &outLen, TINFL_FLAG_PARSE_ZLIB_HEADER);
-                if (p) { txt = Widen(std::string((char*)p, outLen)); mz_free(p); }
+                if (p) {
+                    if (outLen <= 2 * 1024 * 1024) txt = Widen(std::string((char*)p, outLen));
+                    mz_free(p);
+                }
             }
             if (!txt.empty() && txt[0] == 0xFEFF) txt.erase(0, 1);
             static const std::wregex krcLine(L"^\\[\\d+,\\d+\\]", std::regex::multiline);
             Cand c = k.c;
             c.lrc = std::regex_search(txt, krcLine) ? KrcToLrc(txt) : txt;
-            if (c.lrc.find(L':') != std::wstring::npos) AddCand(j, c);
+            if (HasLrcTimestamp(c.lrc)) AddCand(j, c);
         });
     }
     for (auto& t : th) t.join();
@@ -845,11 +1040,13 @@ void ProvKugou(Job& j) {
 void ProvQQ(Job& j) {
     std::wstring q = Trim(Clean(j.title) + L" " + MainArtist(j.artist));
     auto r = ParseJson(HttpGet(L"https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?format=json&inCharset=utf-8&outCharset=utf-8&key=" + Enc(q), 6000, L"https://y.qq.com/"));
-    if (!r.is_object() || !r.contains("data") || !r["data"].is_object() || !r["data"].contains("song") || !r["data"]["song"].contains("itemlist")) return;
+    if (!r.is_object() || !r.contains("data") || !r["data"].is_object() || !r["data"].contains("song") || !r["data"]["song"].is_object() ||
+        !r["data"]["song"].contains("itemlist") || !r["data"]["song"]["itemlist"].is_array()) return;
     std::vector<std::pair<double, std::pair<Cand, std::wstring>>> songs;
     for (auto& s : r["data"]["song"]["itemlist"]) {
+        if (!s.is_object()) continue;
         Cand c; c.src = L"qq"; c.prio = 3; c.title = J(s, "name"); c.artist = J(s, "singer");
-        c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
+        NormCand(c);
         std::wstring mid = J(s, "mid");
         if (!mid.empty()) songs.push_back({Score(c, j, 0), {c, mid}});
     }
@@ -862,7 +1059,7 @@ void ProvQQ(Job& j) {
             auto l = ParseJson(HttpGet(L"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?format=json&nobase64=1&g_tk=5381&songmid=" + Enc(mid), 6000, L"https://y.qq.com/"));
             if (!l.is_object() || !l.contains("lyric") || !l["lyric"].is_string()) return;
             c.lrc = Widen(l["lyric"].get<std::string>());
-            if (c.lrc.find(L"[0") != std::wstring::npos) AddCand(j, c);
+            if (HasLrcTimestamp(c.lrc)) AddCand(j, c);
         });
     }
     for (auto& t : th) t.join();
@@ -874,18 +1071,23 @@ void ProvOvh(Job& j) {
     if (a.empty() || t.empty()) return;
     auto r = ParseJson(HttpGet(L"https://api.lyrics.ovh/v1/" + Enc(a) + L"/" + Enc(t), 6000));
     if (!r.is_object() || !r.contains("lyrics") || !r["lyrics"].is_string()) return;
-    Cand c; c.src = L"lyrics.ovh"; c.prio = 5; c.title = t; c.artist = a;
+    Cand c; c.src = L"lyrics.ovh"; c.prio = 5; c.title = t; c.artist = a; c.unverifiedMeta = true;
     c.plain = Widen(r["lyrics"].get<std::string>());
     if (c.plain.size() > 40) AddPlain(j, std::move(c));
 }
 
-// JS string literal body (between the quotes) -> raw text
-std::string JsUnescape(const std::string& s) {
+// Unescape a JS single-quoted string literal holding JSON text: decode ONLY JS-level escapes (\' and \\)
+// so JSON escapes (\n, \", \uXXXX) remain valid JSON for json::parse!
+std::string JsSingleQuoteToJson(const std::string& s) {
     std::string o;
+    o.reserve(s.size());
     for (size_t i = 0; i < s.size(); i++) {
-        if (s[i] != '\\' || i + 1 >= s.size()) { o += s[i]; continue; }
-        char n = s[++i];
-        if (n == 'n') o += '\n'; else if (n == 't') o += '\t'; else if (n == 'r') o += '\r'; else o += n;
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            char n = s[i + 1];
+            if (n == '\'') { o += '\''; i++; continue; }
+            if (n == '\\') { o += '\\'; i++; continue; }
+        }
+        o += s[i];
     }
     return o;
 }
@@ -897,17 +1099,19 @@ void ProvGenius(Job& j) {
     if (q.empty()) return;
     HttpOpt o; o.browser = true;
     auto r = ParseJson(Http(L"https://genius.com/api/search/song?per_page=5&q=" + Enc(q), o));
-    if (!r.is_object() || !r.contains("response") || !r["response"].contains("sections")) return;
+    if (!r.is_object() || !r.contains("response") || !r["response"].is_object() || !r["response"].contains("sections") || !r["response"]["sections"].is_array()) return;
+    static const std::wregex geniusTrans(L"^genius\\s+(?:english|german|deutsche|french|spanish|russian|korean|japanese|chinese|portuguese|italian|arabic|turkish|polish)?\\s*(?:translations?|romanizations?|traductions?|traducciones|übersetzungen)", std::regex::icase);
     Cand best; double bestS = -1; long long bestId = 0;
     for (auto& sec : r["response"]["sections"]) {
-        if (!sec.contains("hits")) continue;
+        if (!sec.is_object() || !sec.contains("hits") || !sec["hits"].is_array()) continue;
         for (auto& h : sec["hits"]) {
-            if (!h.contains("result")) continue;
+            if (!h.is_object() || !h.contains("result") || !h["result"].is_object()) continue;
             auto& x = h["result"];
-            Cand c; c.src = L"genius"; c.prio = 4; c.title = J(x, "title");
-            c.artist = x.contains("primary_artist") ? J(x["primary_artist"], "name") : J(x, "artist_names");
-            c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
-            double sc = std::max(Score(c, j, 0), [&] { Cand d = c; d.artist = J(x, "artist_names"); d.na = Norm(d.artist); return Score(d, j, 0); }());
+            std::wstring pa = (x.contains("primary_artist") && x["primary_artist"].is_object()) ? J(x["primary_artist"], "name") : J(x, "artist_names");
+            if (std::regex_search(pa, geniusTrans)) continue;   // reject fan-translated Genius pages
+            Cand c; c.src = L"genius"; c.prio = 4; c.title = J(x, "title"); c.artist = pa;
+            NormCand(c);
+            double sc = std::max(Score(c, j, 0), [&] { Cand d = c; d.artist = J(x, "artist_names"); NormCand(d); return Score(d, j, 0); }());
             if (sc > bestS && x.contains("id") && x["id"].is_number_integer()) { bestS = sc; best = c; bestId = x["id"].get<long long>(); }
         }
     }
@@ -919,22 +1123,36 @@ void ProvGenius(Job& j) {
     if (a == std::string::npos) return;
     a += 12;
     size_t b = a;
-    while ((b = js.find("')", b)) != std::string::npos && js[b - 1] == '\\') b++;
+    while ((b = js.find("')", b)) != std::string::npos) {
+        size_t bs = 0;
+        while (b > a + bs && js[b - 1 - bs] == '\\') bs++;
+        if ((bs & 1) == 0) break;
+        b++;
+    }
     if (b == std::string::npos) return;
     std::string html;
-    try { html = json::parse(JsUnescape(js.substr(a, b - a))).get<std::string>(); } catch (...) { return; }
+    try { html = json::parse(JsSingleQuoteToJson(js.substr(a, b - a))).get<std::string>(); } catch (...) { return; }
     size_t p = html.find("rg_embed_body");
     p = p == std::string::npos ? p : html.find('>', p);
     if (p == std::string::npos) return;
-    size_t e = html.find("</div>", p);
-    std::string h = html.substr(p + 1, e == std::string::npos ? std::string::npos : e - p - 1), txt;
+    // Match nested <div>...</div> depth instead of stopping at the first inner </div>
+    size_t pos = p + 1, end = html.size();
+    int depth = 1;
+    while (pos < html.size() && depth > 0) {
+        size_t lt = html.find('<', pos);
+        if (lt == std::string::npos) break;
+        if (html.compare(lt, 4, "<div") == 0) depth++;
+        else if (html.compare(lt, 5, "</div") == 0) { depth--; if (depth == 0) { end = lt; break; } }
+        pos = lt + 1;
+    }
+    std::string h = html.substr(p + 1, end - p - 1), txt;
     // <br> -> line break, other tags (links to annotations, <p>) dropped
     for (size_t i = 0; i < h.size(); i++) {
         if (h[i] == '<') {
             size_t k = h.find('>', i);
             if (k == std::string::npos) break;
             std::string tag = h.substr(i, k - i + 1);
-            if (tag.rfind("<br", 0) == 0 || tag.rfind("</p", 0) == 0) txt += '\n';
+            if (tag.rfind("<br", 0) == 0 || tag.rfind("</p", 0) == 0 || tag.rfind("</div", 0) == 0) txt += '\n';
             i = k;
         } else if (h[i] != '\n' && h[i] != '\r') txt += h[i];
     }
@@ -945,9 +1163,7 @@ void ProvGenius(Job& j) {
 // ---------------------------------------------------------------- prepare for display
 
 std::wstring Key(const std::wstring& t) {
-    std::wstring o;
-    for (wchar_t c : Lower(t)) if (iswalnum(c) || c == L' ' || c > 0x2E7F) o += c;
-    return Trim(o);
+    return NormRaw(t);
 }
 
 void MarkSections(std::vector<Line>& lines) {
@@ -968,12 +1184,10 @@ void MarkSections(std::vector<Line>& lines) {
         for (auto* l : b.ls) c += l->chorus;
         b.type = c * 2 >= (int)b.ls.size() ? SectionType::Chorus : SectionType::Verse;
     }
-    // pre-chorus: a repeating block that leads straight into another repeating block (the real chorus)...
     for (size_t i = 0; i + 1 < blocks.size(); i++) {
         auto& b = blocks[i]; auto& n = blocks[i + 1];
         if (b.type == SectionType::Chorus && n.type == SectionType::Chorus && n.start - b.end < 7 && b.ls.size() <= 4) b.type = SectionType::Pre;
     }
-    // ...or a short non-repeating lead-in right before a chorus
     for (size_t i = 1; i + 1 < blocks.size(); i++) {
         auto& b = blocks[i]; auto& n = blocks[i + 1];
         if (b.type == SectionType::Verse && n.type == SectionType::Chorus && b.ls.size() <= 3) b.type = SectionType::Pre;
@@ -991,42 +1205,96 @@ void MarkSections(std::vector<Line>& lines) {
     }
 }
 
+// Script classification for bilingual LRC filtering: 0 han, 1 kana, 2 hangul, 3 latin, 4 cyrillic, 5 arabic, 6 hebrew, 7 thai
+int LineScriptOf(const std::wstring& t, int* hanCnt = nullptr) {
+    int v[8] = {};
+    for (wchar_t c : t) {
+        if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF)) v[0]++;
+        else if (c >= 0x3040 && c <= 0x30FF) v[1]++;
+        else if (IsHangul(c)) v[2]++;
+        else if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)) v[3]++;
+        else if (c >= 0x400 && c <= 0x4FF) v[4]++;
+        else if ((c >= 0x600 && c <= 0x6FF) || (c >= 0x750 && c <= 0x77F)) v[5]++;
+        else if (c >= 0x590 && c <= 0x5FF) v[6]++;
+        else if (c >= 0xE00 && c <= 0xE7F) v[7]++;
+    }
+    if (hanCnt) *hanCnt = v[0];
+    if (v[1]) { v[1] += v[0]; v[0] = 0; }   // Japanese mixes kanji + kana
+    int best = -1, n = 0;
+    for (int i = 0; i < 8; i++) if (v[i] > n) { n = v[i]; best = i; }
+    return best;
+}
+
 // estimated: guessed line times, so no designed instrumental breaks inside the guess
-std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false) {
+std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false, int titleScript = -1) {
     // drop translation/romanisation lines in another script sitting on top of main-script lines
-    auto scriptOf = [](const std::wstring& t) -> int {
-        int v[8] = {};   // han, kana, hangul, latin, cyrillic, arabic, hebrew, thai
-        for (wchar_t c : t) {
-            if ((c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0xF900 && c <= 0xFAFF)) v[0]++;
-            else if (c >= 0x3040 && c <= 0x30FF) v[1]++;
-            else if ((c >= 0xAC00 && c <= 0xD7AF) || (c >= 0x1100 && c <= 0x11FF) || (c >= 0x3130 && c <= 0x318F)) v[2]++;
-            else if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= 0xC0 && c <= 0x24F && c != 0xD7 && c != 0xF7)) v[3]++;
-            else if (c >= 0x400 && c <= 0x4FF) v[4]++;
-            else if ((c >= 0x600 && c <= 0x6FF) || (c >= 0x750 && c <= 0x77F)) v[5]++;
-            else if (c >= 0x590 && c <= 0x5FF) v[6]++;
-            else if (c >= 0xE00 && c <= 0xE7F) v[7]++;
-        }
-        if (v[1]) { v[1] += v[0]; v[0] = 0; }   // Japanese mixes kanji + kana
-        int best = -1, n = 0;
-        for (int i = 0; i < 8; i++) if (v[i] > n) { n = v[i]; best = i; }
-        return best;
-    };
     std::vector<Raw> raw = raw0;
     {
         std::vector<int> sc(raw.size());
-        std::map<int, int> cnt;
-        for (size_t i = 0; i < raw.size(); i++) { sc[i] = raw[i].text.empty() ? -1 : scriptOf(raw[i].text); if (sc[i] >= 0) cnt[sc[i]]++; }
-        int main = -1, mn = 0, tot = 0;
-        for (auto& [k, v] : cnt) { tot += v; if (v > mn) { mn = v; main = k; } }
+        std::map<int, int> cnt, firstVotes;
+        for (size_t i = 0; i < raw.size(); i++) {
+            sc[i] = raw[i].text.empty() ? -1 : LineScriptOf(raw[i].text);
+            if (sc[i] >= 0) cnt[sc[i]]++;
+        }
+        // When two lines share a timestamp (< 0.6 s) in different scripts, the original almost always precedes its translation!
+        for (size_t i = 0; i + 1 < raw.size(); i++) {
+            if (sc[i] >= 0 && sc[i + 1] >= 0 && sc[i] != sc[i + 1] && std::fabs(raw[i + 1].t - raw[i].t) < 0.6)
+                firstVotes[sc[i]]++;
+        }
+        // Map job's ScriptClass (0 Latin, 1 Cyrillic, 2 CJK, 3 Hangul, 4 Ar/He) to LineScriptOf bonus
+        auto matchesTitle = [&](int lineSc) {
+            if (titleScript == 0) return lineSc == 3;
+            if (titleScript == 1) return lineSc == 4;
+            if (titleScript == 2) return lineSc == 0 || lineSc == 1;
+            if (titleScript == 3) return lineSc == 2;
+            if (titleScript == 4) return lineSc == 5 || lineSc == 6;
+            return false;
+        };
+        int main = -1, tot = 0;
+        double bestScore = -1;
+        for (auto& [k, v] : cnt) tot += v;
+        for (auto& [k, v] : cnt) {
+            // Break 50/50 bilingual ties using first-line-at-timestamp votes and title/artist script (never arbitrarily pick script 0 = Han!)
+            double score = v + firstVotes[k] * 0.6 + (matchesTitle(k) ? std::max(2.0, tot * 0.08) : 0.0);
+            if (score > bestScore) { bestScore = score; main = k; }
+        }
         if (main >= 0 && tot >= 4) {
             std::vector<Raw> keep;
+            std::vector<size_t> keepIdx; std::vector<std::wstring> trOf(raw.size());   // the dropped line's text, kept for the main line it belongs to
             for (size_t i = 0; i < raw.size(); i++) {
-                bool drop = false;
-                if (sc[i] >= 0 && sc[i] != main)
+                bool drop = false; int owner = -1;
+                // In Japanese songs (main == 1), a Kanji-only line (sc == 0) is part of the Japanese lyrics, NOT a Chinese translation!
+                bool compatible = (sc[i] == main) || (main == 1 && sc[i] == 0);
+                if (sc[i] >= 0 && !compatible)
                     for (size_t j = i >= 3 ? i - 3 : 0; j < std::min(raw.size(), i + 4); j++)
-                        if (j != i && sc[j] == main && std::fabs(raw[j].t - raw[i].t) < 0.6) drop = true;
-                if (!drop) keep.push_back(raw[i]);
+                        if (j != i && (sc[j] == main || (main == 1 && sc[j] == 0)) && std::fabs(raw[j].t - raw[i].t) < 0.6) {
+                            drop = true;
+                            if (owner < 0 || std::fabs(raw[j].t - raw[i].t) < std::fabs(raw[owner].t - raw[i].t)) owner = (int)j;
+                        }
+                if (drop && owner >= 0) {
+                    std::wstring tt = Trim(raw[i].text);
+                    if (!tt.empty()) trOf[owner] += (trOf[owner].empty() ? L"" : L" ") + tt;
+                }
+                if (!drop) {
+                    Raw r = raw[i];
+                    // Strip inline "original / translation" when the two halves are clearly in different scripts
+                    size_t sl = r.text.find(L" / ");
+                    if (sl != std::wstring::npos && sl > 1 && sl + 4 < r.text.size()) {
+                        std::wstring left = Trim(r.text.substr(0, sl)), right = Trim(r.text.substr(sl + 3));
+                        int slL = LineScriptOf(left), slR = LineScriptOf(right);
+                        if (slL >= 0 && slR >= 0 && slL != slR && !(main == 1 && ((slL == 0 && slR == 1) || (slL == 1 && slR == 0)))) {
+                            bool keepL = (slL == main || (main == 1 && slL == 0)) || !(slR == main || (main == 1 && slR == 0));
+                            r.text = keepL ? left : right;
+                            r.tr = keepL ? right : left;
+                            r.wt.clear();
+                        }
+                    }
+                    keep.push_back(std::move(r));
+                    keepIdx.push_back(i);
+                }
             }
+            // a translation can sit after its main line in the list, so they are attached once every owner is known
+            for (size_t k = 0; k < keep.size(); k++) if (keep[k].tr.empty()) keep[k].tr = trOf[keepIdx[k]];
             raw.swap(keep);
         }
     }
@@ -1035,6 +1303,7 @@ std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false) 
     for (auto& r : raw) {
         if (!src.empty() && !r.text.empty() && !src.back().text.empty() && r.t - src.back().t < 0.35) {
             src.back().text += L" " + r.text;
+            if (!r.tr.empty()) src.back().tr += (src.back().tr.empty() ? L"" : L" ") + r.tr;
             if (!src.back().wt.empty() && !r.wt.empty()) src.back().wt.insert(src.back().wt.end(), r.wt.begin(), r.wt.end());
             else src.back().wt.clear();
             continue;
@@ -1048,6 +1317,7 @@ std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false) 
         L.t = src[i].t;
         L.text = src[i].text;
         std::vector<double> wt = src[i].wt;
+        L.trans = src[i].tr;
         std::wstring ad;
         if (L.text.find(L'(') != std::wstring::npos)
             for (std::wsregex_iterator it(L.text.begin(), L.text.end(), paren), end; it != end; ++it) {
@@ -1056,8 +1326,28 @@ std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false) 
             }
         if (!ad.empty()) {
             std::wstring rest = Trim(std::regex_replace(L.text, parenAll, L" "));
-            if (!rest.empty()) { L.text = rest; L.adlib = ad; wt.clear(); }
-            else { L.text = ad; L.adlibOnly = true; }
+            if (!rest.empty()) {
+                // Preserve word-level timing by filtering out tokens that lay inside (...) instead of wiping wt!
+                auto origToks = Tokenize(L.text);
+                auto restToks = Tokenize(rest);
+                if (wt.size() == origToks.size() && !restToks.empty()) {
+                    std::vector<double> keptWt;
+                    int depth = 0;
+                    for (size_t k = 0; k < origToks.size(); k++) {
+                        int dBefore = depth;
+                        for (wchar_t ch : origToks[k]) { if (ch == L'(') depth++; else if (ch == L')' && depth > 0) depth--; }
+                        bool inside = dBefore > 0 || origToks[k].find(L'(') != std::wstring::npos || origToks[k].find(L')') != std::wstring::npos;
+                        if (!inside) keptWt.push_back(wt[k]);
+                    }
+                    wt = keptWt.size() == restToks.size() ? std::move(keptWt) : std::vector<double>{};
+                } else {
+                    wt.clear();
+                }
+                L.text = rest;
+                L.adlib = ad;
+            } else {
+                L.text = ad; L.adlibOnly = true;
+            }
         }
         auto words = Tokenize(L.text);
         double next = i + 1 < src.size() ? src[i + 1].t : L.t + 6;
@@ -1081,7 +1371,7 @@ std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false) 
             // without word timing, split the time by how much text each half has
             double tMid = wt.size() == words.size() ? wt[h] : L.t + (next - L.t) * (join(A).size() / (double)std::max<size_t>(1, join(words).size()));
             Line a = L, b = L;
-            a.text = join(A); b.text = join(B); b.t = tMid; b.adlib.clear();
+            a.text = join(A); b.text = join(B); b.t = tMid; b.adlib.clear(); b.trans.clear();
             build(a, A, wt.size() == words.size() ? std::vector<double>(wt.begin(), wt.begin() + h) : std::vector<double>{}, a.t, tMid);
             build(b, B, wt.size() == words.size() ? std::vector<double>(wt.begin() + h, wt.end()) : std::vector<double>{}, tMid, next);
             out.push_back(a); out.push_back(b);
@@ -1090,14 +1380,24 @@ std::vector<Line> Prepare(const std::vector<Raw>& raw0, bool estimated = false) 
         build(L, words, wt, L.t, next);
         out.push_back(L);
     }
-    // chorus = a line that appears more than once
+    // chorus = a line that appears more than once (exact or >= 0.75 token similarity so minor punctuation/adlib tweaks still group)
+    std::vector<std::wstring> keys(out.size());
     std::map<std::wstring, int> cnt, seen;
-    for (auto& L : out) if (!L.text.empty()) cnt[Key(L.text)]++;
-    for (auto& L : out) {
-        if (L.text.empty()) continue;
-        auto k = Key(L.text);
-        L.chorus = cnt[k] > 1 && Tokenize(L.text).size() >= 2;
-        L.rep = seen[k]++;
+    for (size_t i = 0; i < out.size(); i++) {
+        if (out[i].text.empty()) continue;
+        std::wstring k = Key(out[i].text);
+        if (k.empty()) continue;
+        // Map near-identical lines (>= 3 tokens, SimN >= 0.75) onto the first canonical key
+        for (auto& [ek, _] : cnt) {
+            if (ek != k && ek.size() >= 8 && k.size() >= 8 && SimN(ek, k) >= 0.75) { k = ek; break; }
+        }
+        keys[i] = k;
+        cnt[k]++;
+    }
+    for (size_t i = 0; i < out.size(); i++) {
+        if (keys[i].empty()) continue;
+        out[i].chorus = cnt[keys[i]] > 1 && Tokenize(out[i].text).size() >= 2;
+        out[i].rep = seen[keys[i]]++;
     }
     MarkSections(out);
     // long instrumental gaps get a designed break instead of a stale line
@@ -1124,7 +1424,7 @@ std::wstring g_cacheDir = L"*";   // "*" = default under %APPDATA%, empty = no c
 const double kMissTtl = 3 * 3600, kEstTtl = 3 * 86400;
 // A saved miss is only trusted by the same set of sources that missed. Bump this whenever a provider is added or
 // a matching rule changes, so songs that were not found before are looked up again at once.
-const wchar_t* kSourceSet = L"sources-4";   // 4: version markers (slowed / remix ...) now steer the search and the ranking
+const wchar_t* kSourceSet = L"sources-5";   // 5: stricter title/artist/version matching, CJK/Unicode normalisation, bilingual tie-break
 
 // Entries hold the ORIGINAL entry's lyrics and its own duration, never stretched times: whether they fit the track (as is,
 // scaled, or not at all) is decided again on every read with the duration the player reports now. Tracks that name a
@@ -1143,7 +1443,7 @@ std::wstring CachePath(const std::wstring& key) {
     return dir + b;
 }
 
-struct CacheHit { bool found = false, miss = false, estimated = false; std::wstring src, lrc, title, artist; double dur = 0; };
+struct CacheHit { bool found = false, miss = false, instrumental = false, estimated = false; std::wstring src, lrc, title, artist; double dur = 0; };
 
 std::wstring NoBar(std::wstring s) { for (auto& c : s) if (c == L'|' || c == 10 || c == 13) c = L'/'; return s; }
 
@@ -1151,27 +1451,41 @@ CacheHit CacheRead(const std::wstring& key) {
     CacheHit h;
     std::wstring p = CachePath(key);
     if (p.empty()) return h;
-    FILE* fp = _wfopen(p.c_str(), L"rb");
-    if (!fp) return h;
     std::string data;
-    char buf[16384];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof buf, fp)) > 0) data.append(buf, n);
-    fclose(fp);
+    {
+        std::lock_guard<std::mutex> l(g_cacheMu);
+        FILE* fp = _wfopen(p.c_str(), L"rb");
+        if (!fp) return h;
+        char buf[16384];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof buf, fp)) > 0) data.append(buf, n);
+        fclose(fp);
+    }
     std::wstring w = Widen(data);
     size_t nl = w.find(L'\n');
     if (w.rfind(L"#", 0) != 0) return h;
     std::wstring head = w.substr(1, nl == std::wstring::npos ? std::wstring::npos : nl - 1);
+    if (!head.empty() && head.back() == L'\r') head.pop_back();
     std::vector<std::wstring> f;
     { std::wstringstream ss(head); std::wstring x; while (std::getline(ss, x, L'|')) f.push_back(x); }
     double now = (double)time(nullptr);
     if (!f.empty() && f[0] == L"!none") {
         double at = f.size() > 1 ? _wtof(f[1].c_str()) : 0;
         bool sameSources = f.size() > 2 && f[2] == kSourceSet;
-        if (sameSources && now - at < kMissTtl) { h.found = h.miss = true; }
+        bool keyOk = f.size() <= 3 || f[3] == NoBar(key);
+        if (sameSources && keyOk && now - at < kMissTtl) { h.found = h.miss = true; }
+        return h;
+    }
+    if (!f.empty() && f[0] == L"!inst") {
+        double at = f.size() > 1 ? _wtof(f[1].c_str()) : 0;
+        bool sameSources = f.size() > 2 && f[2] == kSourceSet;
+        bool keyOk = f.size() <= 3 || f[3] == NoBar(key);
+        if (sameSources && keyOk && now - at < kEstTtl) { h.found = h.instrumental = true; }
         return h;
     }
     if (nl == std::wstring::npos || f.empty()) return h;
+    // Guard against 32-bit FNV hash collisions when stored key field is present (field 7)
+    if (f.size() > 7 && !f[7].empty() && f[7] != NoBar(key)) return h;
     h.src = f[0];
     h.estimated = f.size() > 2 && f[2] == L"1";
     h.dur = f.size() > 3 ? _wtof(f[3].c_str()) : 0;
@@ -1186,7 +1500,10 @@ CacheHit CacheRead(const std::wstring& key) {
 void CacheWrite(const std::wstring& key, const std::wstring& head, const std::wstring& lrc) {
     std::wstring p = CachePath(key);
     if (p.empty()) return;
-    std::wstring tmp = p + L".tmp";
+    static std::atomic<uint32_t> seq{0};
+    std::lock_guard<std::mutex> l(g_cacheMu);
+    wchar_t suf[32]; swprintf_s(suf, L".%u.%u.tmp", GetCurrentThreadId(), ++seq);
+    std::wstring tmp = p + suf;
     FILE* fp = _wfopen(tmp.c_str(), L"wb");
     if (!fp) return;
     std::string s = Narrow(L"#" + head + L"\n" + lrc);
@@ -1222,11 +1539,11 @@ void Publish(uint32_t track, Lyrics res, const std::wstring& status) {
 
 // scale != 1: case A, a uniform speed change. EVERY time (lines, words; sections, breaks and the duration follow from them)
 // is multiplied; the cached/candidate data stays untouched.
-Lyrics Build(const Cand& c, int revision, bool estimated = false, double scale = 1) {
+Lyrics Build(const Cand& c, int revision, bool estimated = false, double scale = 1, int titleScript = -1) {
     Lyrics r;
     std::vector<Raw> raw = c.raw;
     if (scale != 1) for (auto& x : raw) { x.t *= scale; for (auto& w : x.wt) w *= scale; }
-    r.lines = Prepare(raw, estimated);
+    r.lines = Prepare(raw, estimated, titleScript);
     r.estimated = estimated;
     r.wordSynced = c.word;
     r.source = c.src + (c.word ? L" · word-synced" : L"");
@@ -1243,16 +1560,11 @@ Lyrics Build(const Cand& c, int revision, bool estimated = false, double scale =
 // arrangement of the song (case B): the words are right, the timing is not, so it is delivered untimed (estimated).
 struct Pick { CandP c; double rank = 0; int tier = -1; double scale = 1; };
 
-// Does an entry's timing belong to a track this long? Lyrics are synced to one recording, and the duration is the only
-// thing we know about the track's. LRCLIB matches within 2 s; remasters and album versions are a few seconds off and
-// are fine; beyond max(10 s, 3 %) the intro/outro/cut almost surely differs (a title that names an arrangement the entry
-// does not: 6 s). Unknown durations (entry 0, QQ) cannot be judged by the clock, but lines past the track's end can.
-// A music video runs longer than the song (intro, skit): tolerated, as DurTerm always did.
-// lenient: an unmarked track LONGER than the entry by (tol .. 30 s] still counts (browser uploads and local files with a
-// silent tail keep the right timing from the start), but ranks below every entry that fits normally.
 bool Fits(const Job& j, const Cand& c, double dur, bool* lenient = nullptr) {
     if (lenient) *lenient = false;
     if (dur <= 0) return true;
+    // Speed-changed track + duration-less candidate without speed marker (e.g. QQ): do NOT claim tier 0 over stretched tier-1!
+    if (j.ver.speed != 0 && c.dur <= 0 && c.ver.speed != j.ver.speed) return false;
     if (c.dur > 0) {
         double d = dur - c.dur, tol = std::max(10.0, dur * 0.03);
         if (j.ver.arr && !(c.ver.arr & j.ver.arr)) tol *= 0.6;
@@ -1264,26 +1576,17 @@ bool Fits(const Job& j, const Cand& c, double dur, bool* lenient = nullptr) {
     return !(c.raw.size() >= 4 && c.lastT > dur + 3);
 }
 
-// Case A: the factor (track / entry duration) when the track is plausibly the entry played faster or slower, else 0.
-// Evidence 1: the title says slowed / sped up / nightcore and the direction agrees with the durations (slower = longer),
-//   factor within 0.65-0.95 (faster) or 1.05-1.5 (slower): beyond that it is another song, not a speed change.
-// Evidence 2 (no marker at all, so only ever a SPEED-UP): nothing fits (tiers sort that out), title and artist match exactly
-//   (not "similar"), no arrangement marker (a "Remix" is not a speed change), the original's own last line overruns the
-//   track by > 3 s (its timing is provably impossible), and 1/factor is within 1 % of a canonical rate (x1.10 ... x1.50).
-//   Durations alone cannot tell a speed-up from a shorter edit, so this stays deliberately narrow: a slowed or odd ratio
-//   without a marker is treated as another version (case B), which only costs the timing, not shows wrong timing.
-// Both: enough lines, and the stretched last line must land inside the track and not in its first 60 %. That test is
-// the entry's own lastT / entry duration, so it only rules out lyrics that stop early.
 double SpeedRatio(const Job& j, const Cand& c, double dur) {
     if (dur <= 0 || c.dur <= 0 || c.raw.size() < 6 || c.ver.speed) return 0;
     double r = dur / c.dur, last = c.lastT * r;
-    if (last > dur + 2 || last < dur * 0.6) return 0;
-    if (j.ver.speed) return (j.ver.speed < 0 ? r >= 1.05 && r <= 1.5 : r >= 0.65 && r <= 0.95) ? r : 0;
+    double minTail = j.ver.speed ? 0.35 : 0.60;   // marked speed-edits with long outros still stretch cleanly
+    if (last > dur + 2 || last < dur * minTail) return 0;
+    if (j.ver.speed) return (j.ver.speed < 0 ? r >= 1.05 && r <= 1.55 : r >= 0.62 && r <= 0.95) ? r : 0;
     if (j.ver.arr || j.na.empty() || c.even || r > 0.92 || r < 0.65) return 0;
     if (c.lastT <= dur + 3) return 0;   // the original's last line would not even fit the track: its timing is provably wrong
-    double f = 1 / r;                   // a canonical speed-up rate (x1.1 ... x1.5) within 1 %
-    static const double rates[] = {1.10, 1.15, 1.20, 1.25, 1.30, 1.35, 1.40, 1.50};
-    if (std::none_of(std::begin(rates), std::end(rates), [&](double x) { return std::fabs(f / x - 1) <= 0.01; })) return 0;
+    double f = 1 / r;                   // canonical speed-up rates (x1.1..x1.5) OR semitone pitch-shift ratios 2^(k/12) within 1.2 %
+    static const double rates[] = {1.05946, 1.10, 1.12246, 1.15, 1.18921, 1.20, 1.25, 1.25992, 1.30, 1.33484, 1.35, 1.40, 1.41421, 1.50};
+    if (std::none_of(std::begin(rates), std::end(rates), [&](double x) { return std::fabs(f / x - 1) <= 0.012; })) return 0;
     return SimN(c.nt, j.nt) >= 1 && SimN(c.na, j.na) >= 0.8 ? r : 0;
 }
 
@@ -1293,10 +1596,6 @@ Pick Eval(const Job& j, const CandP& c, double dur) {
     bool len = false;
     if (s > thr && Fits(j, *c, dur, &len)) { p.tier = 0; p.rank = s - Penalty(*c, dur) - (len ? 1.0 : 0); return p; }
     if (dur <= 0) return p;
-    // the same song, but the timing does not fit: scaled (A), else another version (B). Without an artist the identity
-    // cannot be vouched for, so such an entry is dropped as it always was.
-    // Both need the identity to stand on title + artist alone (no duration bonus, no cross-script half credit: 4.2):
-    // a wrong song must not turn into "another version of the song".
     if (!j.na.empty() && s0 > thr + 1.1) {
         double r = SpeedRatio(j, *c, dur);
         if (r > 0) { p.tier = 1; p.scale = r; p.rank = s0 + 0.8 - Penalty(*c, c->dur); return p; }
@@ -1316,21 +1615,20 @@ std::vector<Pick> Rank(Job& j, double dur) {
         for (auto& p : out) votes[p.c->na]++;
         for (auto& p : out) p.rank += 0.25 * std::min(votes[p.c->na] - 1, 4);
     }
-    // JS order: rank (to the nearest half point), then word-synced first, then source preference
+    // Smooth ranking: word-synced clean tier-0 gets a modest +0.35 bonus (no 0.5-point cliff!)
     std::stable_sort(out.begin(), out.end(), [](const Pick& a, const Pick& b) {
-        if (a.tier != b.tier) return a.tier < b.tier;   // fits as is beats scaled beats "another version", whatever the scores
-        double ra = std::round(a.rank * 2), rb = std::round(b.rank * 2);
-        if (ra != rb) return ra > rb;
+        if (a.tier != b.tier) return a.tier < b.tier;
+        double ra = a.rank + (a.c->word && a.tier == 0 ? 0.35 : 0.0);
+        double rb = b.rank + (b.c->word && b.tier == 0 ? 0.35 : 0.0);
+        if (std::fabs(ra - rb) > 0.05) return ra > rb;
         if (a.c->word != b.c->word) return a.c->word;
         return a.c->prio < b.c->prio;
     });
     return out;
 }
 
-// The lyrics to show for a pick: as they are, stretched (tier 1), or, for another arrangement (tier 2), the same words
-// with guessed times and an honest source note: Lyrics::estimated makes the display show only the title card.
 Lyrics Make(const Job& j, const Pick& p, int revision, double dur) {
-    if (p.tier != 2) return Build(*p.c, revision, false, p.scale);
+    if (p.tier != 2) return Build(*p.c, revision, false, p.scale, j.titleScript);
     Cand e = *p.c;
     std::wstring plain;
     for (auto& x : e.raw) plain += x.text + L"\n";   // an empty text = an instrumental marker = a verse break
@@ -1338,7 +1636,7 @@ Lyrics Make(const Job& j, const Pick& p, int revision, double dur) {
     Prep(e, j);
     wchar_t note[96]; swprintf_s(note, L" · different version (%.0f s vs %.0f s)", p.c->dur, dur);   // lyrics entry vs track
     Lyrics r;
-    if (e.raw.size() > 2) r = Build(e, revision, true);
+    if (e.raw.size() > 2) r = Build(e, revision, true, 1, j.titleScript);
     r.estimated = true; r.revision = revision; r.upgrade = revision > 0; r.duration = dur;
     r.matchTitle = p.c->title; r.matchArtist = p.c->artist;
     r.source = p.c->src + note;
@@ -1380,12 +1678,13 @@ void Fetch(std::shared_ptr<Job> job) {
     CacheHit hit = CacheRead(key);
     if (hit.found) {
         if (hit.miss) { Publish(track, Lyrics{}, L"no synced lyrics · saved"); return; }
+        if (hit.instrumental) { Publish(track, Lyrics{}, L"instrumental · saved"); return; }
         Cand c; c.src = hit.src; c.lrc = hit.lrc; c.dur = hit.dur;
-        c.title = hit.title.empty() ? j.title : hit.title; c.artist = hit.title.empty() ? j.artist : hit.artist;   // entries of the first format carry no names
-        c.nt = Norm(c.title); c.na = Norm(c.artist); c.ver = VersionOf(c.title);
+        c.title = hit.title.empty() ? j.title : hit.title; c.artist = hit.title.empty() ? j.artist : hit.artist;
+        NormCand(c);
         Prep(c, j);
         if (c.raw.size() > 2 && hit.estimated) {
-            Lyrics r = Build(c, 0, true);
+            Lyrics r = Build(c, 0, true, 1, j.titleScript);
             r.estimated = true;
             r.source = c.src + L" · plain · estimated timing · saved";
             std::wstring st = r.source;
@@ -1397,7 +1696,8 @@ void Fetch(std::shared_ptr<Job> job) {
             pollDur(0);
             if (j.ver.speed || j.ver.arr) waitDur(1.5);   // a marked version: do not flash the original's timing first
             Pick p = Eval(j, cp, j.dur);
-            if (p.tier >= 0) {
+            // Only short-circuit cache when it genuinely fits (tier 0) or stretches a speed-marked track (tier 1) — never lock in a tier-2 mismatch without checking network!
+            if (p.tier == 0 || (p.tier == 1 && j.ver.speed != 0)) {
                 auto show = [&](const Pick& q, int rev) {
                     if (q.tier < 0) { Lyrics w; w.upgrade = true; w.revision = 1; Publish(track, std::move(w), L"no synced lyrics · other version"); return; }   // withdrawn
                     Lyrics r = Make(j, q, rev, j.dur);
@@ -1503,7 +1803,11 @@ void Fetch(std::shared_ptr<Job> job) {
             bool stale = !mine || mine->tier != curTier || std::fabs(mine->scale - curScale) > 1e-6;
             bool tierUp = best && mine && best->c != cur && best->tier < mine->tier;
             bool better = false;
-            if (best && best->c != cur && !upgraded && mine) better = (best->c->word && !cur->word && best->rank >= mine->rank - 0.5) || best->rank >= mine->rank + 1.5;
+            if (best && best->c != cur && !upgraded && mine) {
+                double bestEff = best->rank + (best->c->word && best->tier == 0 ? 0.35 : 0.0);
+                double mineEff = mine->rank + (cur->word && mine->tier == 0 ? 0.35 : 0.0);
+                better = (best->c->word && !cur->word && best->rank >= mine->rank - 0.35) || bestEff >= mineEff + 1.2;
+            }
             if (!best && !mine) {   // nothing left that fits at all: take the lyrics back
                 cur.reset();
                 Lyrics w; w.upgrade = true; w.revision = 1;
@@ -1513,7 +1817,17 @@ void Fetch(std::shared_ptr<Job> job) {
                 deliver(*best, 1, dur, stale ? "duration" : tierUp ? "fits" : "better");
             }
         }
-        if (!cur && !hold && syncedDone && !looseLaunched && !j.na.empty() && !getenv("OVERCAST_LYRICS_PLAIN_ONLY")) {
+        // If an exact LRCLIB instrumental record (title + artist + duration match) arrived and any synced match is weak/tier>0, trust instrumental!
+        if (!instrumental && syncedDone) {
+            double ps;
+            CandP bp = bestPlain(dur, ps);
+            if (bp && bp->instrumental && ps >= 5.2 && (!cur || curTier > 0 || (best && best->rank < 4.5))) {
+                cur.reset();
+                instrumental = true;
+                Publish(track, Lyrics{}, L"instrumental");
+            }
+        }
+        if (!cur && !hold && !instrumental && syncedDone && !looseLaunched && !j.na.empty() && !getenv("OVERCAST_LYRICS_PLAIN_ONLY")) {
             // nothing synced under the full name: one looser LRCLIB pass by title alone, artist matched fuzzily
             looseLaunched = true;
             std::wstring path = L"search?q=" + Enc(Clean(j.title));
@@ -1536,7 +1850,7 @@ void Fetch(std::shared_ptr<Job> job) {
                 if (c.raw.size() > 2) {
                     plainShown = bp;
                     estCand = c;
-                    Lyrics r = Build(c, 0, true);
+                    Lyrics r = Build(c, 0, true, 1, j.titleScript);
                     r.source = c.src + L" · plain · estimated timing";
                     std::wstring st = r.source;
                     Publish(track, std::move(r), st);
@@ -1547,11 +1861,10 @@ void Fetch(std::shared_ptr<Job> job) {
                 Publish(track, Lyrics{}, L"no synced lyrics · looking for plain text");
             }
         }
-        // nothing can beat a word-synced exact match by the upgrade margin: stop early
-        // ...but not while the duration is still to come: it may show that what went out is another version
+        // Only stop early on a high-confidence tier-0 word-synced exact match (never cancel LRCLIB for a shaky tier-1/low-rank word match)
         bool waitDur = (cur || hold) && dur <= 0 && durPending && now < 3.0;
-        if (waitDur && allDone) Sleep(20);   // the wait above returns at once when nothing is running any more
-        if (!waitDur && cur && cur->word && !ranked.empty() && ranked[0].c == cur && ranked[0].tier == curTier && ranked[0].rank >= 5.0) break;
+        if (waitDur && allDone) Sleep(20);
+        if (!waitDur && cur && cur->word && curTier == 0 && !ranked.empty() && ranked[0].c == cur && ranked[0].tier == 0 && ranked[0].rank >= 5.2) break;
         if (now > 10 || (!waitDur && (allDone || (cur && syncedDone) || plainShown || instrumental))) break;
     }
     j.cancel = true;   // stragglers stop before their next request
@@ -1562,16 +1875,20 @@ void Fetch(std::shared_ptr<Job> job) {
         std::lock_guard<std::mutex> l(g_mu);
         if (g_reqTrack != track) return;
     }
-    if (cur) {
-        wchar_t h[160]; swprintf_s(h, L"%s|%d|0|%.1f|%lld|", cur->src.c_str(), cur->word ? 1 : 0, cur->dur, (long long)time(nullptr));
-        CacheWrite(key, h + NoBar(cur->title) + L"|" + NoBar(cur->artist), cur->lrc);
+    // Cache the best ranked candidate (may be better than cur if upgrade budget was already spent)
+    CandP toCache = (!ranked.empty() && ranked[0].tier <= 1) ? ranked[0].c : cur;
+    if (instrumental) {
+        CacheWrite(key, L"!inst|" + std::to_wstring((long long)time(nullptr)) + L"|" + kSourceSet + L"|" + NoBar(key), L"");
+    } else if (toCache) {
+        wchar_t h[160]; swprintf_s(h, L"%s|%d|0|%.1f|%lld|", toCache->src.c_str(), toCache->word ? 1 : 0, toCache->dur, (long long)time(nullptr));
+        CacheWrite(key, h + NoBar(toCache->title) + L"|" + NoBar(toCache->artist) + L"|" + NoBar(key), toCache->lrc);
     } else if (plainShown) {
         wchar_t h[160]; swprintf_s(h, L"%s|0|1|%.1f|%lld|", estCand.src.c_str(), estCand.dur, (long long)time(nullptr));
-        CacheWrite(key, h + NoBar(estCand.title) + L"|" + NoBar(estCand.artist), estCand.lrc);
+        CacheWrite(key, h + NoBar(estCand.title) + L"|" + NoBar(estCand.artist) + L"|" + NoBar(key), estCand.lrc);
     } else {
         if (verdict) setStatus(L"no synced lyrics");
         else Publish(track, Lyrics{}, L"no synced lyrics");
-        CacheWrite(key, L"!none|" + std::to_wstring((long long)time(nullptr)) + L"|" + kSourceSet, L"");
+        CacheWrite(key, L"!none|" + std::to_wstring((long long)time(nullptr)) + L"|" + kSourceSet + L"|" + NoBar(key), L"");
     }
 }
 
@@ -1593,6 +1910,9 @@ WarmHost g_warm[] = {
 };
 std::atomic<int> g_playingOverride{-1};   // bench: pretend music is playing (1) instead of asking the media session
 std::atomic<bool> g_started{false};
+std::mutex g_warmMu;
+std::condition_variable g_warmCv;
+std::thread g_warmThread;
 
 std::wstring HostKey(const WarmHost& h) {
     URL_COMPONENTS uc{sizeof uc};
@@ -1602,10 +1922,10 @@ std::wstring HostKey(const WarmHost& h) {
 }
 
 void Touch(WarmHost& h) {
-    if (h.busy.exchange(true)) return;
+    if (g_shuttingDown || h.busy.exchange(true)) return;
     std::thread([&h] {
         HttpOpt o; o.head = true; o.browser = h.browser; o.timeoutMs = 5000;
-        Http(h.url, o);
+        if (!g_shuttingDown) Http(h.url, o);
         h.busy = false;
     }).detach();
 }
@@ -1613,8 +1933,12 @@ void Touch(WarmHost& h) {
 void WarmLoop() {
     for (auto& h : g_warm) Touch(h);   // app start: resolve names and open the connections right away
     bool wasPlaying = false;
-    for (;;) {
-        Sleep(2000);
+    while (!g_shuttingDown) {
+        {
+            std::unique_lock<std::mutex> lk(g_warmMu);
+            g_warmCv.wait_for(lk, std::chrono::seconds(2), [] { return g_shuttingDown.load(); });
+        }
+        if (g_shuttingDown) break;
         bool playing;
         if (g_playingOverride >= 0) playing = g_playingOverride > 0;
         else { NowPlaying np = media::Snapshot(); playing = np.valid && np.playing; }
@@ -1639,7 +1963,7 @@ std::vector<std::wstring> Tokenize(const std::wstring& text) {
     std::vector<std::wstring> out;
     std::wstring cur;
     for (wchar_t c : text) {
-        if (iswspace(c)) { if (!cur.empty()) { out.push_back(cur); cur.clear(); } continue; }
+        if (IsUniSpace(c)) { if (!cur.empty()) { out.push_back(cur); cur.clear(); } continue; }
         if (iswpunct(c) && !cur.empty()) { cur += c; continue; }
         cur += c;
         if (IsCJK(c) && cur.size() >= 2) { out.push_back(cur); cur.clear(); }
@@ -1653,7 +1977,7 @@ bool IsSmallWord(const std::wstring& w) {
         L"is", L"am", L"are", L"was", L"be", L"i", L"my", L"me", L"you", L"your", L"we", L"our", L"it", L"its", L"it's", L"i'm", L"i'll", L"you're", L"that",
         L"this", L"with", L"from", L"as", L"up", L"oh", L"ooh", L"yeah", L"no", L"do", L"don't", L"can", L"just", L"like"};
     std::wstring k;
-    for (wchar_t c : Lower(w)) if (iswalpha(c) || c == L'\'') k += c;
+    for (wchar_t c : Lower(w)) if (IsUniAlpha(c) || c == L'\'') k += c;
     return smallWords.count(k) > 0;
 }
 
@@ -1664,7 +1988,11 @@ void Request(uint32_t trackId, const std::wstring& title, const std::wstring& ar
     auto [t, a] = FixMeta(title, artist);
     job->title = t; job->artist = a;
     job->nt = Norm(Clean(t)); job->na = Norm(MainArtist(a));
-    job->nraw = Norm(title); job->ntRaw = Norm(Clean(title));
+    job->naFull = NormRaw(a);
+    job->nAlbum = Norm(album);
+    job->nraw = NormRaw(title);   // keeps brackets and post-dash text so inT can spot artists in upload titles
+    job->ntRaw = Norm(Clean(title));
+    job->titleScript = ScriptClass(job->nt + L" " + job->na);
     job->ver = VersionOf(title);   // from the raw title: FixMeta and Clean() cut the marker off
     static const std::wregex vid(L"official\\s*(?:music\\s*)?video|music\\s*video|lyrics?\\s*video|\\bm/?v\\b|visuali[sz]er", std::regex::icase);
     job->video = std::regex_search(title, vid);
@@ -1709,7 +2037,20 @@ bool Busy(uint32_t trackId) { std::lock_guard<std::mutex> l(g_mu); return g_busy
 
 void Start() {
     if (g_started.exchange(true)) return;
-    std::thread(WarmLoop).detach();
+    g_shuttingDown = false;
+    g_warmThread = std::thread(WarmLoop);
+}
+
+void Stop() {
+    g_shuttingDown = true;
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        if (g_job) g_job->cancel = true;
+    }
+    g_warmCv.notify_all();
+    if (g_warmThread.joinable()) g_warmThread.join();
+    g_started = false;
+    CloseSessions();
 }
 
 // How long each provider keeps an idle connection: per (host, wait) a private session makes a request, waits,
@@ -1750,7 +2091,7 @@ int Bench(const std::wstring& path, const std::wstring& cacheDir, double gap, bo
     std::string line;
     while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.size() >= 3 && (unsigned char)line[0] == 0xEF) line.erase(0, 3);
+        if (line.size() >= 3 && (unsigned char)line[0] == 0xEF && (unsigned char)line[1] == 0xBB && (unsigned char)line[2] == 0xBF) line.erase(0, 3);
         if (line.empty() || line[0] == '#') continue;
         std::wstring w = Widen(line);
         size_t a = w.find(L'\t'), b = a == std::wstring::npos ? a : w.find(L'\t', a + 1);

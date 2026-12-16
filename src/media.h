@@ -1,6 +1,7 @@
 #pragma once
 #include <string>
 #include <vector>
+#include <memory>
 #include <cstdint>
 
 // What is playing right now, from the Windows media session (Spotify, browsers, any player with media keys).
@@ -18,9 +19,10 @@ struct NowPlaying {
     bool located = true;        // the clock is believable (false: track was already running at app start and no timeline)
     bool playing = false;
     bool valid = false;
-    std::vector<uint8_t> art;   // encoded cover image (jpeg/png), may be empty
+    std::shared_ptr<const std::vector<uint8_t>> art;   // encoded cover image (jpeg/png), shared for O(1) snapshots
     uint32_t trackId = 0;       // changes whenever title/artist change
     uint32_t artId = 0;         // changes whenever the cover changes
+    bool HasArt() const { return art && !art->empty(); }
     double Position(double now) const { return position + (playing ? (now - positionAt) * rate : 0); }
     // The player has gone quiet about its position (typical for browsers): our clock is pure extrapolation.
     bool Sparse(double now) const { return playing && (reports <= 1 || now - reportAt > 12); }

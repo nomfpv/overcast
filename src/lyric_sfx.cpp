@@ -48,7 +48,10 @@ struct Ring {
     std::atomic<uint32_t> head{0}, tail{0};
     bool Push(const Cmd& c) {
         uint32_t h = head.load(std::memory_order_relaxed);
-        if (h - tail.load(std::memory_order_acquire) >= N) return false;
+        uint32_t used = h - tail.load(std::memory_order_acquire);
+        // Reserve the last 8 slots exclusively for control commands (CMix / CStop) so mute/stop are never dropped
+        uint32_t limit = c.type == CPlay ? (N - 8) : N;
+        if (used >= limit) return false;
         buf[h % N] = c;
         head.store(h + 1, std::memory_order_release);
         return true;
@@ -147,10 +150,13 @@ struct Synth {
             for (auto& x : v) if (x.on && x.s.tag == c.tag && x.stopAt < 0) x.stopAt = std::max<int64_t>(x.n, 0);
             return;
         }
-        // a free voice, else the oldest one
+        // a free voice, else the oldest non-riser voice (protect active pre-chorus risers from voice stealing)
         Voice* w = nullptr;
         for (auto& x : v) if (!x.on) { w = &x; break; }
-        if (!w) { w = &v[0]; for (auto& x : v) if (x.n > w->n) w = &x; }
+        if (!w) {
+            for (auto& x : v) if (x.s.tag != 1 && (!w || x.n > w->n)) w = &x;
+            if (!w) { w = &v[0]; for (auto& x : v) if (x.n > w->n) w = &x; }
+        }
         *w = Voice{};
         w->s = c.s; w->on = true;
         w->n = c.at > 0 ? (int64_t)std::llround((now - c.at - c.s.delay) * sr) : -(int64_t)(c.s.delay * sr);
@@ -254,6 +260,8 @@ struct Synth {
         float rtMax = mix.rt60 * 1.3f;
         if (!any && idle > (int64_t)(rtMax * sr)) {
             std::fill(out, out + frames * 2, 0.0f);
+            // Keep smoothed mix parameters tracking targets while idle so wake-up doesn't ramp from stale gain/cutoff
+            gainS = mix.gain; wetS = mix.wet; lpS = mix.lowpass;
             peak *= 0.9f;
             return;
         }
@@ -265,15 +273,17 @@ struct Synth {
         rev.SetRt(mix.rt60, sr);
         float sm = 1 - std::exp(-1 / (0.02f * sr));
         float pk = 0;
+        float lpA = 1 - std::exp(-2 * 3.14159265f * lpS / sr);
         for (int i = 0; i < frames; i++) {
             gainS += (mix.gain - gainS) * sm;
             wetS += (mix.wet - wetS) * sm;
             lpS += (mix.lowpass - lpS) * sm;
+            // Recompute lowpass coefficient every 16 samples instead of per-sample expf (~16x faster)
+            if ((i & 15) == 0) lpA = 1 - std::exp(-2 * 3.14159265f * lpS / sr);
             float rl, rr;
             rev.Process(busS[i], rl, rr);
             float L = busL[i] + rl * wetS * 4, R = busR[i] + rr * wetS * 4;
-            float a = 1 - std::exp(-2 * 3.14159265f * lpS / sr);   // behind the glass: a little muffled
-            lpL += a * (L - lpL); lpR += a * (R - lpR);
+            lpL += lpA * (L - lpL); lpR += lpA * (R - lpR);
             // high-pass at 45 Hz: the song's kick and bass own the very bottom
             float io[2] = {lpL, lpR};
             for (int ch = 0; ch < 2; ch++) {
@@ -464,12 +474,12 @@ struct Director {
             float big = e.strength;
             bool chorus = e.section == 2 || big > 0.95f;
             Spec s = base(g * (0.55f + 0.45f * big) * 0.75f);
-            if (L == Minimal) { s.tAmt = 0.5f; s.tF0 = 95 * J(0.05f); s.tF1 = 58; s.tGlide = 0.04f; s.tDecay = 0.18f; s.atk = 0.002f; s.rel = 0.18f; s.send = 0.15f; Play(s); lastBig = at > 0 ? at : clock; return s.gain; }
+            if (L == Minimal) { s.tAmt = 0.5f; s.tF0 = 95 * J(0.05f); s.tF1 = 58; s.tGlide = 0.04f; s.tDecay = 0.18f; s.atk = 0.002f; s.rel = 0.18f; s.send = 0.15f; Play(s); if (at == 0) lastBig = clock; return s.gain; }
             if (L == Editorial) {          // a stamp
                 s.tAmt = 0.8f; s.tF0 = 175 * J(0.05f); s.tF1 = 88; s.tGlide = 0.02f; s.tDecay = 0.1f;
                 s.nMode = 1; s.nF0 = s.nF1 = 1300 * J(0.1f); s.nQ = 0.8f; s.nAmt = 0.5f; s.atk = 0.001f; s.rel = 0.045f;
                 s.cAmt = 0.4f; s.cLp = 2500; s.send = 0.08f; s.gain *= 0.93f;
-                Play(s); lastBig = at > 0 ? at : clock; return s.gain;
+                Play(s); if (at == 0) lastBig = clock; return s.gain;
             }
             // a short sub thump with a clean transient
             s.tAmt = 0.85f; s.tF0 = 140 * J(0.06f); s.tF1 = 58; s.tGlide = 0.04f; s.tDecay = (L == Neon ? 0.13f : 0.17f) * (0.8f + 0.4f * big);
@@ -491,7 +501,7 @@ struct Director {
                 Spec h = base(g * 0.5f * big); h.nMode = 2; h.nF0 = 6500 * J(0.1f); h.nF1 = 10500; h.nSweep = 0.4f; h.nAmt = 0.28f;
                 h.atk = 0.004f; h.rel = 0.32f; h.width = 1; h.send = 0.55f; Play(h);
             }
-            lastBig = at > 0 ? at : clock;
+            if (at == 0) lastBig = clock;
             return s.gain;
         }
         case K::Carry: {
@@ -765,7 +775,8 @@ void Update(const Settings& user, const Settings& eff, double dt, bool paused) {
             nextRap = song + 1.0 / 9;
         }
     } else d.clock = NowSeconds();
-    bool on = g_recording || (user.sound && user.ly.sfx && user.ly.enabled && !paused);
+    // Lyric SFX has its own toggle and volume slider — keep it independent of weather sound mute (user.sound)
+    bool on = g_recording || (user.ly.sfx && user.ly.enabled && !paused);
     float vol = g_recording ? LyricSettings{}.sfxVolume : user.ly.sfxVolume;
     d.ch = EffectiveChar(user);
     d.look = d.ch.engine;

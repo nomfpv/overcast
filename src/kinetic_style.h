@@ -44,6 +44,7 @@ struct Text {
     float density = 1.5f;       // sung words per second
     float lineLen = 6, repetition = 0.3f, shout = 0, profanity = 0;
     float love = 0, loss = 0, night = 0, city = 0, money = 0, violence = 0, faith = 0, party = 0, nature = 0, cold = 0, heat = 0, dream = 0, tech = 0;
+    float winter = 0, sunny = 0;   // season words (snow, christmas / summer, sunshine), for the song-picks-the-weather mode
     int timing = 0;             // 0 word-synced, 1 line, 2 estimated
     std::wstring sample;        // some of the text, for font coverage checks
 };

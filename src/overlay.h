@@ -8,12 +8,15 @@
 class Overlay {
 public:
     bool Create(HMONITOR mon, int index, bool excludeFromCapture);
-    void Render(WindowTracker& tracker, double dt, POINT cursor, bool paused, const Settings& user);
+    void Render(WindowTracker& tracker, double dt, POINT cursor, bool paused, const Settings& user, int monitorCount);
     void Destroy();
+    bool CopyBackBuffer(ComPtr<ID3D11ShaderResourceView>& outSrv) const;   // live snapshot hotkey
+    bool deviceLost = false;
     HWND hwnd{};
     HMONITOR monitor{};
     RECT rect{};
     float paperWhite = 1.0f;
+    bool hdrActive = false;
     DesktopCapture capture;
     Weather weather;
     // snapshot mode renders offscreen so frames can be flattened over the desktop and saved
@@ -30,11 +33,15 @@ private:
     ComPtr<IDCompositionTarget> target_;
     ComPtr<IDCompositionVisual> visual_;
     ComPtr<ID3D11RenderTargetView> rtv_;
+    ComPtr<ID3D11DeviceContext1> ctx1_;
     bool visible_ = true;
     HANDLE waitable_ = nullptr;      // signalled when this monitor can take another frame without Present blocking
     double skippedDt_ = 0;           // time of ticks this monitor sat out, handed to its next frame
     bool shownInCapture_ = false;    // display affinity currently lets screen capture see this window
-    int frameNo_ = 0;                // frames presented while visible to capture (numbers the corner marker)
+    bool wallpaperMode_ = false;     // currently parented to desktop WorkerW (behind windows)
+    Settings monEff_;                // eased per-monitor override settings (when monPreset/monScale differ)
+    bool monEffInit_ = false;
+    uint32_t frameNo_ = 0;           // frames presented while visible to capture (numbers the corner marker)
 };
 
-float QueryPaperWhite(HMONITOR mon); // SDR white level in scRGB units (1.0 = 80 nits)
+float QueryPaperWhite(HMONITOR mon, bool* hdrActive = nullptr); // SDR white level in scRGB units (1.0 = 80 nits) + real HDR state

@@ -11,7 +11,7 @@ VOut VS(uint id : SV_VertexID) {
     return o;
 }
 
-float3 SrgbToLinear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float3 SrgbToLinear(float3 c) { return c <= 0.04045 ? c / 12.92 : pow(max((c + 0.055) / 1.055, 0.0), 2.4); }
 
 float4 PS_SrgbToLinear(VOut i) : SV_Target {
     float4 c = gSrc.SampleLevel(gSamp, i.uv, 0);
