@@ -37,5 +37,11 @@ private:
     ComPtr<ID3D11ShaderResourceView> rawSrv_;
     D3D11_TEXTURE2D_DESC rawDesc_{};
     ComPtr<ID3D11Buffer> unCb_;
+    // 8-bit source: the frame is copied here, then converted to linear. One per monitor: monitors that differ in
+    // size or format must not take turns reallocating a shared copy every frame.
+    ComPtr<ID3D11Texture2D> staging_;
+    ComPtr<ID3D11ShaderResourceView> stagingSrv_;
+    D3D11_TEXTURE2D_DESC stagingDesc_{};
+    ComPtr<ID3D11Buffer> sdrCb_;
     double retryAt_ = 0;
 };

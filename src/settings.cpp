@@ -153,8 +153,8 @@ void Settings::MusicPreset(int level) {
 }
 
 const char* kPresetNames[] = {"Drizzle", "Study rain", "Rain on glass", "Downpour", "Thunderstorm",
-                              "Window seat", "Foggy morning", "Snowfall", "Blizzard"};
-const int kPresetCount = 9;
+                              "Window seat", "Foggy morning", "Snowfall", "Blizzard", "Lyrics only"};
+const int kPresetCount = 10;
 
 void Settings::ApplyPreset(int i) {
     Settings keep = *this;
@@ -195,5 +195,9 @@ void Settings::ApplyPreset(int i) {
     case 8: // Blizzard
         reflect = 0; rain = 0; glass = 0; fog = 0.35f; mist = 0.1f; haze = 0.4f; storm = 0; snow = 1.0f; snowSize = 0.4f; snowPile = 0.9f; wind = 0.85f; gusts = 1.0f;
         darkness = 0.25f; vignette = 0.5f; break;
+    case 9: // Lyrics only: no weather at all, the words move over a clear desktop
+        rain = 0; splashes = 0; glass = 0; mist = 0; fog = 0; dirt = 0; focus = 0; haze = 0; storm = 0; snow = 0; snowPile = 0;
+        wind = 0; gusts = 0; darkness = 0; vignette = 0; reflect = 0;
+        ly.enabled = true; break;
     }
 }

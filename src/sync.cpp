@@ -486,6 +486,20 @@ void Update(const Lyrics& ly, uint32_t trackId, const NowPlaying& np, double now
 double Offset() { return S.applied; }
 float Confidence() { return S.locked ? S.conf : 0; }
 
+void Resync() {
+    if (!S.track) return;
+    LOG("sync: re-sync asked for, forgetting %+.2f s for this song", S.applied);
+    if (M.enabled) {
+        std::lock_guard<std::mutex> l(M.mu);
+        if (M.m.erase(SongKey(S.app, S.track))) { M.dirty = true; M.nextSave = 0; }
+    }
+    NowPlaying np;
+    np.app = S.app;
+    ResetTrack(S.track, np);   // the song's own memory is gone, so this starts from the player's usual delay at most
+    S.lySig = 0;               // rebuild the lyric events on the next Update
+    MemSave();
+}
+
 // ================================================================ offline test harness
 namespace {
 struct Sample { double t, err, terr; };

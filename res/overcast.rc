@@ -1,0 +1,33 @@
+#include <winver.h>
+
+// overcast's icon: pixel art in a Zelda style (Song of Storms: a rain cloud with the Triforce, a note, rupee rain),
+// made by tools/icon/make-icon-pixel.py. overcast.ico holds 16 to 256 px, overcast.png is the 512 px render.
+1 ICON "overcast.ico"
+2 RCDATA "overcast_32.png"   // the 32x32 pixel art itself, drawn pixel-sharp in the settings window and the flyout
+
+// what Explorer shows under Properties > Details (the version comes from project() in CMakeLists.txt)
+1 VERSIONINFO
+FILEVERSION OVERCAST_VER_MAJOR, OVERCAST_VER_MINOR, OVERCAST_VER_PATCH, 0
+PRODUCTVERSION OVERCAST_VER_MAJOR, OVERCAST_VER_MINOR, OVERCAST_VER_PATCH, 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "nomfpv"
+      VALUE "FileDescription", "overcast"
+      VALUE "FileVersion", OVERCAST_VERSION
+      VALUE "InternalName", "overcast"
+      VALUE "OriginalFilename", "overcast.exe"
+      VALUE "ProductName", "overcast"
+      VALUE "ProductVersion", OVERCAST_VERSION
+      VALUE "LegalCopyright", "Copyright (c) 2026 nomfpv. MIT licence with the Commons Clause"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

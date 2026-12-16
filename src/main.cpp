@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <shlobj.h>
+#include <wtsapi32.h>
 
 bool SaveSnapshot(Overlay& o, const std::wstring& path);
 extern bool g_snapshotMode;
@@ -99,37 +100,38 @@ constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr int kHotkeyPause = 1;
 constexpr UINT_PTR kModalTimer = 7;
 void RunFrame();
-enum { ID_SETTINGS = 100, ID_PAUSE, ID_QUIT, ID_PRESET0 = 200, ID_USER0 = 300, ID_VIEW0 = 400 };
+enum { ID_SETTINGS = 100, ID_PAUSE, ID_QUIT, ID_RESYNC, ID_LYRICS, ID_PRESET0 = 200, ID_USER0 = 300, ID_VIEW0 = 400 };
 std::vector<std::string> g_trayUser;   // saved presets as listed in the open tray menu
 
 Settings g_settings;
 std::vector<std::unique_ptr<Overlay>> g_overlays;
 WindowTracker g_tracker;
 bool g_paused = false, g_running = true, g_rebuild = false;
+// paused by Windows, not by the user: the session is locked, the PC is going to sleep, or the displays are off.
+// Nothing can be seen then, so drawing (and capturing a desktop that is not there) only costs power.
+bool g_locked = false, g_suspended = false, g_displayOff = false;
+bool SystemPaused() { return g_locked || g_suspended || g_displayOff; }
+UINT g_taskbarCreated = 0;         // Explorer (re)started: the tray icon has to be added again
+HPOWERNOTIFY g_displayNotify{};
 HWND g_msgWnd{};
 NOTIFYICONDATAW g_tray{};
 bool g_excludeFromCapture = true;
 std::wstring g_background;
 
+// Right-click: only the few things you want without opening anything. Song, lyrics and weather live in the flyout
+// (left-click).
 void ShowTrayMenu() {
-    HMENU m = CreatePopupMenu(), presets = CreatePopupMenu();
-    HMENU view = CreatePopupMenu();
-    for (int i = 0; i < kPresetCount; i++)
-        AppendMenuW(presets, MF_STRING | (g_settings.preset == i && g_settings.userPreset.empty() ? MF_CHECKED : 0), ID_PRESET0 + i, Widen(kPresetNames[i]).c_str());
-    g_trayUser = Settings::UserPresets();
-    if (g_trayUser.size() > 60) g_trayUser.resize(60);
-    if (!g_trayUser.empty()) AppendMenuW(presets, MF_SEPARATOR, 0, nullptr);
-    for (size_t i = 0; i < g_trayUser.size(); i++)
-        AppendMenuW(presets, MF_STRING | (g_settings.userPreset == g_trayUser[i] ? MF_CHECKED : 0), ID_USER0 + (UINT)i, Widen(g_trayUser[i]).c_str());
-    const wchar_t* viewNames[] = {L"Full weather", L"Cinematic", L"Balanced", L"Easy to read", L"Barely there"};
-    int viewNow = (int)std::lround(g_settings.clarity * 4);
-    for (int i = 0; i < 5; i++) AppendMenuW(view, MF_STRING | (viewNow == i ? MF_CHECKED : 0), ID_VIEW0 + i, viewNames[i]);
+    HMENU m = CreatePopupMenu();
+    NowPlaying np = kinetic::demo::Active() ? kinetic::demo::Playing() : media::Snapshot();
+    bool song = np.valid && !np.title.empty();
     AppendMenuW(m, MF_STRING, ID_SETTINGS, L"Settings");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)presets, L"Weather");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)view, L"Viewability");
-    AppendMenuW(m, MF_STRING | (g_paused ? MF_CHECKED : 0), ID_PAUSE, L"Pause\tCtrl+Alt+W");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit");
+    AppendMenuW(m, MF_STRING | (g_paused ? MF_CHECKED : 0), ID_PAUSE, L"Pause weather\tCtrl+Alt+W");
+    AppendMenuW(m, MF_STRING | (g_settings.ly.enabled ? MF_CHECKED : 0), ID_LYRICS, L"Show lyrics");
+    AppendMenuW(m, MF_STRING | (song && g_settings.ly.enabled ? 0 : MF_GRAYED), ID_RESYNC, L"Re-sync lyrics");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_QUIT, L"Quit overcast");
+    SetMenuDefaultItem(m, ID_SETTINGS, FALSE);
     POINT p;
     GetCursorPos(&p);
     SetForegroundWindow(g_msgWnd);
@@ -143,13 +145,16 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_TRAY:
         if (LOWORD(l) == WM_RBUTTONUP || LOWORD(l) == WM_CONTEXTMENU) ShowTrayMenu();
-        if (LOWORD(l) == WM_LBUTTONUP) ui::Toggle();
+        if (LOWORD(l) == WM_LBUTTONDBLCLK) ui::Show();
+        if (LOWORD(l) == WM_LBUTTONUP) ui::ToggleFlyout(g_msgWnd, 1);
         return 0;
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id == ID_SETTINGS) ui::Show();
         else if (id == ID_PAUSE) g_paused = !g_paused;
         else if (id == ID_QUIT) g_running = false;
+        else if (id == ID_RESYNC) sync::Resync();
+        else if (id == ID_LYRICS) { g_settings.ly.enabled = !g_settings.ly.enabled; g_settings.Save(); }
         else if (id >= ID_PRESET0 && id < ID_PRESET0 + kPresetCount) { g_settings.ApplyPreset(id - ID_PRESET0); g_settings.Save(); }
         else if (id >= ID_USER0 && id < ID_USER0 + (int)g_trayUser.size()) { g_settings.ApplyUserPreset(g_trayUser[id - ID_USER0]); g_settings.Save(); }
         else if (id >= ID_VIEW0 && id < ID_VIEW0 + 5) { g_settings.clarity = (id - ID_VIEW0) / 4.0f; g_settings.Save(); }
@@ -166,6 +171,31 @@ LRESULT CALLBACK MsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:
         g_rebuild = true;
+        return 0;
+    case WM_WTSSESSION_CHANGE:
+        if (w == WTS_SESSION_LOCK || w == WTS_SESSION_UNLOCK) {
+            g_locked = w == WTS_SESSION_LOCK;
+            LOG("session %s", g_locked ? "locked: pausing" : "unlocked: resuming");
+        }
+        return 0;
+    case WM_POWERBROADCAST:
+        if (w == PBT_APMSUSPEND) { g_suspended = true; LOG("going to sleep: pausing"); }
+        else if (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
+            if (g_suspended) LOG("woke up: resuming");
+            g_suspended = false;
+            g_rebuild = true;        // monitors may have changed while asleep
+        } else if (w == PBT_POWERSETTINGCHANGE) {
+            auto* ps = (POWERBROADCAST_SETTING*)l;
+            if (ps && ps->PowerSetting == GUID_CONSOLE_DISPLAY_STATE && ps->DataLength >= sizeof(DWORD)) {
+                bool off = *(DWORD*)ps->Data == 0;   // 0 off, 1 on, 2 dimmed
+                if (off != g_displayOff) LOG("displays %s", off ? "off: pausing" : "on: resuming");
+                g_displayOff = off;
+            }
+        }
+        return TRUE;
+    }
+    if (g_taskbarCreated && m == g_taskbarCreated) {
+        Shell_NotifyIconW(NIM_ADD, &g_tray);   // Explorer restarted and forgot every tray icon
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -236,14 +266,25 @@ void RunFrame() {
     lap(1);
     POINT cursor;
     GetCursorPos(&cursor);
+    // the "SDR content brightness" slider in Windows can move while we run, and no message says so: look again now and then
+    static double nextWhiteCheck = 0;
+    if (!g_snapshotMode && now > nextWhiteCheck) {
+        nextWhiteCheck = now + 2.0;
+        for (auto& o : g_overlays) {
+            if (o->capture.fixedImage) continue;
+            float pw = QueryPaperWhite(o->monitor);
+            if (std::abs(pw - o->paperWhite) > 0.005f) { LOG("overlay %d: paper white %.2f -> %.2f", o->index, o->paperWhite, pw); o->paperWhite = pw; }
+        }
+    }
+    const bool sysPaused = SystemPaused();
     for (auto& o : g_overlays) {
         bool fs = g_settings.pauseFullscreen && g_tracker.foregroundFullscreen && g_tracker.foregroundMonitor == o->monitor;
-        o->Render(g_tracker, dt, cursor, g_paused || fs, g_settings);
+        o->Render(g_tracker, dt, cursor, g_paused || fs || sysPaused, g_settings);
     }
     lap(2);
-    lyricsfx::Update(g_settings, g_sky.eff, dt, g_paused);   // right after the lyrics drew this frame
+    lyricsfx::Update(g_settings, g_sky.eff, dt, g_paused || sysPaused);   // right after the lyrics drew this frame
     if (!g_snapshotMode) {
-        audio::Update(g_settings, g_sky.eff, dt, g_paused);
+        audio::Update(g_settings, g_sky.eff, dt, g_paused || sysPaused);
         lap(8);
         bool changed = false;
         ui::Render(g_settings, changed, g_fps, g_paused);
@@ -256,7 +297,10 @@ void RunFrame() {
     double busy = (NowSeconds() - now) * 1000;
     g_prof.busy += busy; g_prof.frames++;
     if (busy > g_prof.worst && g_prof.frames > 1) { g_prof.worst = busy; for (int k = 0; k < Prof::N; k++) g_prof.worstParts[k] = g_prof.cur[k]; }
-    if (!g_snapshotMode) WaitForNextRefresh(now);
+    if (!g_snapshotMode) {
+        if (sysPaused) Sleep(50);   // nothing on screen: tick slowly (vblank waits return at once with the displays off)
+        else WaitForNextRefresh(now);
+    }
     lap(9);
     if (g_settings.fpsCap > 0) {
         double budget = 1.0 / g_settings.fpsCap - (NowSeconds() - now);
@@ -322,6 +366,8 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     SetUnhandledExceptionFilter(CrashFilter);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    // our own taskbar identity: the button groups and pins as "overcast" and Windows looks its icon up fresh
+    SetCurrentProcessExplicitAppUserModelID(L"nomfpv.overcast");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
     // command line: --snapshot out.png [--seconds 6] [--preset N] [--frames N --every S]
@@ -461,6 +507,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         g_tray.hIcon = ui::AppIcon(GetSystemMetrics(SM_CXSMICON));
         wcscpy_s(g_tray.szTip, L"overcast");
         Shell_NotifyIconW(NIM_ADD, &g_tray);
+        g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        ChangeWindowMessageFilterEx(g_msgWnd, g_taskbarCreated, MSGFLT_ALLOW, nullptr);
+        WTSRegisterSessionNotification(g_msgWnd, NOTIFY_FOR_THIS_SESSION);
+        g_displayNotify = RegisterPowerSettingNotification(g_msgWnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         RegisterHotKey(g_msgWnd, kHotkeyPause, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'W');
         audio::Init();
         g_sky.onStrike = [](const Strike& s) { audio::Thunder(s); };
@@ -493,9 +543,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             if (++snapsTaken >= snapFrames) break;
             nextSnap += snapEvery;
         }
-    }    if (!g_snapshotMode) {
+    }
+    if (!g_snapshotMode) {
         g_settings.Save();
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        WTSUnRegisterSessionNotification(g_msgWnd);
+        if (g_displayNotify) UnregisterPowerSettingNotification(g_displayNotify);
         audio::Shutdown();
         ui::Shutdown();
     }

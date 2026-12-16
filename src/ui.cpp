@@ -1,6 +1,9 @@
 #include "ui.h"
 #include "gpu.h"
 #include "kinetic.h"
+#include "media.h"
+#include "sync.h"
+#include <shellapi.h>
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_win32.h"
@@ -784,21 +787,83 @@ bool Viewability(float* v) {
 bool g_focusSearch = false;
 float g_footTip = 0;
 
+// The app icon as a texture for the header: the PNG built into the exe as resource 2. Made on the device the UI
+// draws with (the app's, or the offscreen snapshot's own).
+ID3D11Device* g_uiDevice = nullptr;
+// An encoded picture (png, jpeg...) as a texture on the given device; null if it cannot be read.
+ComPtr<ID3D11ShaderResourceView> DecodeImage(const BYTE* data, size_t size, ID3D11Device* dev) {
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (!data || !size || !dev) return srv;
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICStream> st;
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> fr;
+    ComPtr<IWICFormatConverter> cv;
+    UINT w = 0, h = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) ||
+        FAILED(wic->CreateStream(&st)) || FAILED(st->InitializeFromMemory((BYTE*)data, (DWORD)size)) ||
+        FAILED(wic->CreateDecoderFromStream(st.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) || FAILED(dec->GetFrame(0, &fr)) ||
+        FAILED(wic->CreateFormatConverter(&cv)) ||
+        FAILED(cv->Initialize(fr.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
+        FAILED(cv->GetSize(&w, &h)) || w == 0 || h == 0 || w > 8192 || h > 8192)
+        return srv;
+    std::vector<BYTE> px((size_t)w * h * 4);
+    if (FAILED(cv->CopyPixels(nullptr, w * 4, (UINT)px.size(), px.data()))) return srv;
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_IMMUTABLE; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA sd{px.data(), w * 4, 0};
+    ComPtr<ID3D11Texture2D> tex;
+    if (SUCCEEDED(dev->CreateTexture2D(&d, &sd, &tex))) dev->CreateShaderResourceView(tex.Get(), nullptr, &srv);
+    return srv;
+}
+
+ID3D11ShaderResourceView* LogoSrv() {
+    static ComPtr<ID3D11ShaderResourceView> srv;
+    static bool tried = false;
+    if (tried || !g_uiDevice) return srv.Get();
+    tried = true;
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(2), RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
+    if (const BYTE* data = g ? (const BYTE*)LockResource(g) : nullptr) srv = DecodeImage(data, SizeofResource(nullptr, r), g_uiDevice);
+    return srv.Get();
+}
+
+// The pixel-art logo, pixel-sharp: whole multiples of its 32 px, sampled nearest (ImGui samples smoothly otherwise).
+// Returns the size it was drawn at.
+float DrawLogo(ImDrawList* dl, ImVec2 centre) {
+    ID3D11ShaderResourceView* logo = LogoSrv();
+    if (!logo) return 0;
+    const float k = (float)std::max(1, (int)std::floor(g_sc + 0.25f)), sz = 32 * k;
+    ImVec2 a(std::round(centre.x - sz * 0.5f), std::round(centre.y - sz * 0.5f));
+    dl->AddCallback([](const ImDrawList*, const ImDrawCmd*) {
+        auto* rs = (ImGui_ImplDX11_RenderState*)ImGui::GetPlatformIO().Renderer_RenderState;
+        static ComPtr<ID3D11SamplerState> point;
+        static ID3D11Device* made = nullptr;
+        if (!rs) return;
+        if (made != rs->Device) {
+            D3D11_SAMPLER_DESC d{};
+            d.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            d.AddressU = d.AddressV = d.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            d.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+            point.Reset();
+            rs->Device->CreateSamplerState(&d, &point);
+            made = rs->Device;
+        }
+        rs->DeviceContext->PSSetSamplers(0, 1, point.GetAddressOf());
+    }, nullptr);
+    dl->AddImage((ImTextureID)logo, a, ImVec2(a.x + sz, a.y + sz));
+    dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr);
+    return sz;
+}
+
 void Header(float fps, bool& paused) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const float w = ImGui::GetContentRegionAvail().x, h = S(44);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    // a small cloud with three drops
-    ImVec2 c(p.x + S(15), p.y + S(15));
-    dl->AddCircleFilled(ImVec2(c.x - S(6), c.y + S(2)), S(5.5f), kText, 20);
-    dl->AddCircleFilled(ImVec2(c.x + S(1), c.y - S(2.5f)), S(7.5f), kText, 24);
-    dl->AddCircleFilled(ImVec2(c.x + S(8.5f), c.y + S(2.5f)), S(5), kText, 20);
-    dl->AddRectFilled(ImVec2(c.x - S(6), c.y + S(2)), ImVec2(c.x + S(8.5f), c.y + S(7.5f)), kText, S(2));
-    for (int i = 0; i < 3; i++) {
-        float x = c.x - S(5) + i * S(6);
-        dl->AddLine(ImVec2(x, c.y + S(11.5f)), ImVec2(x - S(1.8f), c.y + S(16.5f)), kAccent, S(1.8f));
-    }
-    TextAt(dl, g_fTitle, ImVec2(p.x + S(38), p.y + S(15) - g_fTitle->FontSize * 0.5f - S(1)), kText, "overcast");
+    // the app icon itself (res/overcast_32.png, built into the exe)
+    float lw = DrawLogo(dl, ImVec2(p.x + S(15), p.y + S(15)));
+    TextAt(dl, g_fTitle, ImVec2(p.x + std::max(S(38), S(15) + lw * 0.5f + S(8)), p.y + S(15) - g_fTitle->FontSize * 0.5f - S(1)), kText, "overcast");
 
     // live / paused pill on the right
     const char* label = paused ? "paused" : "live";
@@ -955,6 +1020,7 @@ const char* kPresetInfo[] = {
     "thick fog and condensation, almost no rain",
     "soft snow drifting in a light wind",
     "dense snow, strong wind, deep piles",
+    "no weather at all, just the lyrics over a clear desktop",
 };
 
 // One line under the preset tiles: what the chosen preset is, or what you are pointing at, and whether the weather
@@ -1261,6 +1327,426 @@ typedef void (*PageFn)(Settings&, bool&, bool&);
 PageFn kPageFns[kPages] = {nullptr, PageWeather, PageGlass, PageLyrics, PageMusic, PageSystem};
 
 // Context, fonts and style; shared by the real window and the offscreen --ui-snapshot.
+// ---------------------------------------------------------------- tray flyout
+// Left-click on the tray icon opens this small panel above the icon: what is playing, how the lyrics are doing, the
+// weather presets and viewability, pause and the way to the full settings. It has its own window and ImGui context
+// (sharing the settings window's fonts) and closes when it loses focus, like the Windows 11 quick settings.
+
+HWND g_fly{};
+ComPtr<IDXGISwapChain1> g_flySwap;
+ComPtr<ID3D11RenderTargetView> g_flyRtv;
+ImGuiContext *g_flyCtx = nullptr, *g_mainCtx = nullptr;
+bool g_flyVisible = false;
+double g_flyHiddenAt = -1;
+int g_flyW = 0, g_flyH = 0;
+ComPtr<ID3D11ShaderResourceView> g_cover;
+uint32_t g_coverArt = 0, g_coverTrack = 0;
+bool g_flyOpenSettings = false;
+constexpr float kFlyW = 360, kFlyH = 548;
+
+void FlyHide() {
+    if (!g_flyVisible) return;
+    ShowWindow(g_fly, SW_HIDE);
+    g_flyVisible = false;
+    g_flyHiddenAt = NowSeconds();
+}
+
+LRESULT CALLBACK FlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (g_flyCtx) {
+        ImGuiContext* prev = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(g_flyCtx);
+        LRESULT r = ImGui_ImplWin32_WndProcHandler(h, m, w, l);
+        ImGui::SetCurrentContext(prev);
+        if (r) return r;
+    }
+    switch (m) {
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) FlyHide();
+        return 0;
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) { FlyHide(); return 0; }
+        break;
+    case WM_CLOSE:
+        FlyHide();
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+void FlyCreateRT() {
+    ComPtr<ID3D11Texture2D> back;
+    g_flySwap->GetBuffer(0, IID_PPV_ARGS(&back));
+    g_gpu.device->CreateRenderTargetView(back.Get(), nullptr, &g_flyRtv);
+}
+
+bool FlyInit() {
+    WNDCLASSEXW wc{sizeof wc};
+    wc.lpfnWndProc = FlyProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"overcast.flyout";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    RegisterClassExW(&wc);
+    g_flyW = (int)S(kFlyW); g_flyH = (int)S(kFlyH);
+    g_fly = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"overcast", WS_POPUP, 0, 0, g_flyW, g_flyH,
+                            nullptr, nullptr, wc.hInstance, nullptr);
+    if (!g_fly) return false;
+    // Windows 11: rounded corners and the system shadow, a dark hairline border
+    DWORD corner = 2;   // DWMWCP_ROUND
+    DwmSetWindowAttribute(g_fly, 33 /*DWMWA_WINDOW_CORNER_PREFERENCE*/, &corner, sizeof corner);
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_fly, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    COLORREF border = RGB(46, 49, 58);
+    DwmSetWindowAttribute(g_fly, 34 /*DWMWA_BORDER_COLOR*/, &border, sizeof border);
+    DXGI_SWAP_CHAIN_DESC1 sd{};
+    sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.BufferCount = 2;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    if (FAILED(g_gpu.factory->CreateSwapChainForHwnd(g_gpu.device.Get(), g_fly, &sd, nullptr, nullptr, &g_flySwap))) return false;
+    FlyCreateRT();
+    g_mainCtx = ImGui::GetCurrentContext();
+    g_flyCtx = ImGui::CreateContext(ImGui::GetIO().Fonts);   // same fonts as the settings window
+    ImGui::SetCurrentContext(g_flyCtx);
+    ImGui::GetIO().IniFilename = nullptr;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    Style();
+    ImGui_ImplWin32_Init(g_fly);
+    ImGui_ImplDX11_Init(g_gpu.device.Get(), g_gpu.ctx.Get());
+    ImGui::SetCurrentContext(g_mainCtx);
+    return true;
+}
+
+// Above the tray icon, inside the work area, on whichever edge the taskbar is.
+void FlyPlace(HWND trayWnd, UINT trayId) {
+    NOTIFYICONIDENTIFIER ni{sizeof ni};
+    ni.hWnd = trayWnd; ni.uID = trayId;
+    RECT ir{};
+    POINT a;
+    if (SUCCEEDED(Shell_NotifyIconGetRect(&ni, &ir))) a = {(ir.left + ir.right) / 2, (ir.top + ir.bottom) / 2};
+    else GetCursorPos(&a);
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(MonitorFromPoint(a, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT wa = mi.rcWork, mr = mi.rcMonitor;
+    const int W = g_flyW, H = g_flyH, gap = (int)S(12);
+    int x = a.x - W / 2, y;
+    if (wa.bottom < mr.bottom) y = wa.bottom - H - gap;                     // taskbar at the bottom
+    else if (wa.top > mr.top) y = wa.top + gap;                             // at the top
+    else if (wa.left > mr.left) { x = wa.left + gap; y = a.y - H / 2; }     // left
+    else if (wa.right < mr.right) { x = wa.right - W - gap; y = a.y - H / 2; }
+    else y = a.y > (mr.top + mr.bottom) / 2 ? a.y - H - gap * 2 : a.y + gap * 2;   // auto-hidden taskbar
+    x = std::clamp(x, (int)wa.left + gap, (int)wa.right - W - gap);
+    y = std::clamp(y, (int)wa.top + gap, (int)wa.bottom - H - gap);
+    SetWindowPos(g_fly, HWND_TOPMOST, x, y, W, H, SWP_SHOWWINDOW);
+}
+
+// The playing song's cover, decoded once per change.
+ID3D11ShaderResourceView* Cover(const NowPlaying& np, ID3D11Device* dev) {
+    if (np.art.empty()) { g_cover.Reset(); g_coverArt = 0; return nullptr; }
+    if (np.artId != g_coverArt || np.trackId != g_coverTrack) {
+        g_coverArt = np.artId; g_coverTrack = np.trackId;
+        g_cover = DecodeImage(np.art.data(), np.art.size(), dev);
+    }
+    return g_cover.Get();
+}
+
+std::string Clock(double t) {
+    if (t < 0 || t > 359999) t = 0;
+    int s = (int)t;
+    return Fmt("%d:%02d", s / 60, s % 60);
+}
+
+// text cut to a width with an ellipsis
+void TextFit(ImDrawList* dl, ImFont* f, ImVec2 p, ImU32 col, const std::string& t, float maxW) {
+    if (Measure(f, t.c_str()).x <= maxW) { TextAt(dl, f, p, col, t.c_str()); return; }
+    std::string s = t;
+    while (!s.empty() && Measure(f, (s + "...").c_str()).x > maxW) {
+        s.pop_back();
+        while (!s.empty() && (s.back() & 0xC0) == 0x80) s.pop_back();   // never cut a UTF-8 character in half
+    }
+    TextAt(dl, f, p, col, (s + "...").c_str());
+}
+
+// a small round icon button; draw(dl, centre, colour) paints the glyph
+template <class F> bool IconButton(const char* id, float d, F draw, const char* tip = nullptr) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool c = ImGui::InvisibleButton(id, ImVec2(d, d));
+    bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 ctr(p.x + d * 0.5f, p.y + d * 0.5f);
+    dl->AddCircleFilled(ctr, d * 0.5f, held ? kAccentDeep : hov ? IM_COL32(44, 47, 57, 255) : IM_COL32(31, 33, 41, 255), 24);
+    draw(dl, ctr, hov ? kText : IM_COL32(200, 203, 212, 255));
+    FocusRing(p, ImVec2(p.x + d, p.y + d));
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (tip) Tip(tip);
+    return c;
+}
+
+// a pill-shaped text button
+bool PillButton(const char* label, ImVec2 size, bool primary = false) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool c = ImGui::InvisibleButton(label, size);
+    bool hov = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImU32 bg = primary ? (held ? kAccentDeep : hov ? IM_COL32(222, 100, 102, 255) : kAccent)
+                       : (held ? kAccentDeep : hov ? IM_COL32(44, 47, 57, 255) : IM_COL32(31, 33, 41, 255));
+    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), bg, size.y * 0.5f);
+    std::string bare = Bare(label);
+    ImVec2 ts = Measure(g_fText, bare.c_str());
+    TextAt(dl, g_fText, ImVec2(p.x + (size.x - ts.x) * 0.5f, p.y + (size.y - ts.y) * 0.5f - S(1)), primary || hov ? IM_COL32(255, 255, 255, 255) : kText, bare.c_str());
+    FocusRing(p, ImVec2(p.x + size.x, p.y + size.y));
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    return c;
+}
+
+void FlyLabel(const char* t) {
+    ImGui::Dummy(ImVec2(0, S(6)));
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    ImVec2 ts = Measure(g_fMono, t);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    TextAt(dl, g_fMono, p, kDim, t);
+    dl->AddRectFilled(ImVec2(p.x + ts.x + S(10), p.y + ts.y * 0.5f), ImVec2(p.x + w, p.y + ts.y * 0.5f + S(1)), kLine);
+    ImGui::Dummy(ImVec2(w, ts.y + S(4)));
+}
+
+void FlyFrame(Settings& s, bool& changed, bool& paused, ID3D11Device* dev) {
+    g_cur = &s;
+    const bool keepSearch = g_searching;
+    g_searching = false; g_advOn = true; g_inAdv = false; g_resetAll = false; g_secTitle = nullptr;
+    if (g_builtin.empty())
+        for (int i = 0; i < kPresetCount; i++) { Settings k; k.ApplyPreset(i); g_builtin.push_back(k); }
+
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImGui::GetIO().DisplaySize);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(16), S(14)));
+    ImGui::Begin("##fly", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                                       ImGuiWindowFlags_NoScrollWithMouse);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float W = ImGui::GetContentRegionAvail().x;
+    const double now = NowSeconds();
+    float dtime = ImGui::GetIO().DeltaTime;
+
+    // ---- header: the app, and whether the weather runs
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float lw = DrawLogo(dl, ImVec2(p.x + S(11), p.y + S(11)));
+        TextAt(dl, g_fText, ImVec2(p.x + std::max(S(30), S(11) + lw * 0.5f + S(8)), p.y + S(11) - g_fText->FontSize * 0.5f - S(1)), kText, "overcast");
+        const char* st = paused ? "paused" : "live";
+        ImVec2 ts = Measure(g_fMono, st);
+        float pw = ts.x + S(26), ph = S(22);
+        ImVec2 a(p.x + W - pw, p.y), b(p.x + W, p.y + ph);
+        ImGui::SetCursorScreenPos(a);
+        if (ImGui::InvisibleButton("##live", ImVec2(pw, ph))) { paused = !paused; changed = true; }
+        bool hov = ImGui::IsItemHovered();
+        Tip(paused ? "Weather is paused. Click to resume (Ctrl+Alt+W)." : "Weather is running. Click to pause (Ctrl+Alt+W).");
+        dl->AddRectFilled(a, b, hov ? IM_COL32(40, 43, 52, 255) : IM_COL32(28, 30, 37, 255), ph * 0.5f);
+        dl->AddCircleFilled(ImVec2(a.x + S(11), a.y + ph * 0.5f), S(3.2f), paused ? kDim : IM_COL32(110, 214, 140, 255), 12);
+        TextAt(dl, g_fMono, ImVec2(a.x + S(19), a.y + (ph - ts.y) * 0.5f), paused ? kDim : kText, st);
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + S(30)));
+    }
+
+    // ---- now playing
+    NowPlaying np = kinetic::demo::Active() ? kinetic::demo::Playing() : media::Snapshot();
+    const bool song = np.valid && !np.title.empty();
+    {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        const float ch = S(96), art = S(64), pad = S(12);
+        ImVec2 q(p.x + W, p.y + ch);
+        dl->AddRectFilled(p, q, kPanel, S(12));
+        ImVec2 a0(p.x + pad, p.y + pad), a1(a0.x + art, a0.y + art);
+        ID3D11ShaderResourceView* cov = song ? Cover(np, dev) : nullptr;
+        if (cov) dl->AddImageRounded((ImTextureID)cov, a0, a1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, S(8));
+        else {
+            dl->AddRectFilled(a0, a1, IM_COL32(30, 33, 41, 255), S(8));
+            // a quiet note glyph
+            ImVec2 c((a0.x + a1.x) * 0.5f, (a0.y + a1.y) * 0.5f);
+            dl->AddCircleFilled(ImVec2(c.x - S(5), c.y + S(8)), S(6), IM_COL32(70, 75, 90, 255), 16);
+            dl->AddRectFilled(ImVec2(c.x, c.y - S(14)), ImVec2(c.x + S(2.5f), c.y + S(8)), IM_COL32(70, 75, 90, 255));
+            dl->AddRectFilled(ImVec2(c.x, c.y - S(14)), ImVec2(c.x + S(10), c.y - S(10)), IM_COL32(70, 75, 90, 255), S(1));
+        }
+        const float tx = a1.x + S(12), tw = q.x - pad - tx;
+        if (song) {
+            TextFit(dl, g_fText, ImVec2(tx, a0.y + S(2)), IM_COL32(255, 255, 255, 255), Narrow(np.title), tw);
+            TextFit(dl, g_fText, ImVec2(tx, a0.y + S(22)), kDim, Narrow(np.artist.empty() ? std::wstring(L"Unknown artist") : np.artist), tw);
+            // the player: "Spotify.exe", "dev.addenator.Swiftify.Qt", "Chrome!App" -> its readable name
+            std::string app;
+            {
+                std::string raw = Narrow(np.app);
+                if (raw.size() > 4 && _stricmp(raw.c_str() + raw.size() - 4, ".exe") == 0) raw.resize(raw.size() - 4);
+                for (size_t i = 0; i <= raw.size();) {
+                    size_t j = raw.find_first_of(".!_", i);
+                    if (j == std::string::npos) j = raw.size();
+                    std::string part = raw.substr(i, j - i), low = Lower(part);
+                    if (part.size() > 2 && low != "app" && low != "desktop" && low != "exe" && low != "com" && low != "dev" && low != "org") app = part;
+                    i = j + 1;
+                }
+                if (app.empty()) app = raw;
+                if (!app.empty()) app[0] = (char)toupper((unsigned char)app[0]);
+            }
+            double dur = np.duration, pos = np.Position(now);
+            std::string times = dur > 1 ? Clock(pos) + " / " + Clock(dur) : "";
+            float timesW = times.empty() ? 0 : Measure(g_fMono, times.c_str()).x;
+            TextFit(dl, g_fMono, ImVec2(tx, a0.y + S(46)), kFaint, (np.playing ? "" : "paused \xc2\xb7 ") + app, tw - timesW - S(8));
+            if (!times.empty()) TextAt(dl, g_fMono, ImVec2(q.x - pad - timesW, a0.y + S(46)), kFaint, times.c_str());
+            // progress
+            float fr = dur > 1 ? (float)Clamp01(pos / dur) : 0;
+            float by = p.y + ch - S(12);
+            dl->AddRectFilled(ImVec2(p.x + pad, by), ImVec2(q.x - pad, by + S(3)), IM_COL32(40, 43, 52, 255), S(2));
+            dl->AddRectFilled(ImVec2(p.x + pad, by), ImVec2(p.x + pad + (q.x - p.x - 2 * pad) * fr, by + S(3)), kAccent, S(2));
+        } else {
+            TextAt(dl, g_fText, ImVec2(tx, a0.y + S(6)), kText, "Nothing playing");
+            ImGui::PushClipRect(ImVec2(tx, a0.y), ImVec2(q.x - pad, q.y), true);
+            ImVec2 tp(tx, a0.y + S(30));
+            dl->AddText(g_fText, g_fText->FontSize * 0.82f, tp, kDim, "Lyrics appear when Spotify, a browser or", nullptr, tw);
+            dl->AddText(g_fText, g_fText->FontSize * 0.82f, ImVec2(tp.x, tp.y + S(16)), kDim, "any player plays music.", nullptr, tw);
+            ImGui::PopClipRect();
+        }
+        ImGui::Dummy(ImVec2(W, ch));
+    }
+
+    // ---- lyrics
+    FlyLabel("LYRICS");
+    {
+        // status: a dot and the source, without the style note kinetic adds
+        std::string st = Narrow(kinetic::Status());
+        if (auto bar = st.find(" | "); bar != std::string::npos) st.resize(bar);
+        ImU32 dot = kDim;
+        if (!s.ly.enabled) st = "turned off";
+        else if (!song) st = "waiting for a song";
+        else if (st.empty() || st.find("finding") != std::string::npos) { st = "finding lyrics..."; dot = IM_COL32(232, 186, 92, 255); }
+        else if (st.find("no ") == 0) dot = IM_COL32(200, 110, 100, 255);
+        else dot = IM_COL32(110, 214, 140, 255);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        const float rh = S(28);
+        dl->AddCircleFilled(ImVec2(p.x + S(5), p.y + rh * 0.5f), S(3.5f), dot, 12);
+        TextFit(dl, g_fText, ImVec2(p.x + S(16), p.y + (rh - g_fText->FontSize) * 0.5f - S(1)), kText, st, W - S(80));
+        // show lyrics switch
+        float sw = S(34), sh = S(18), sx = p.x + W - sw, cy = p.y + rh * 0.5f;
+        ImGui::SetCursorScreenPos(ImVec2(sx - S(4), p.y));
+        if (ImGui::InvisibleButton("##lyon", ImVec2(sw + S(4), rh))) { s.ly.enabled = !s.ly.enabled; changed = true; }
+        bool hov = ImGui::IsItemHovered();
+        Tip(s.ly.enabled ? "Lyrics are shown. Click to hide them." : "Lyrics are hidden. Click to show them.");
+        ImGuiStorage* stg = ImGui::GetStateStorage();
+        ImGuiID kid = ImGui::GetID("##lyknob");
+        float k = Approach(stg->GetFloat(kid, s.ly.enabled ? 1.f : 0.f), s.ly.enabled ? 1.f : 0.f, 18.f, dtime);
+        stg->SetFloat(kid, k);
+        ImVec4 off = V4(IM_COL32(48, 51, 61, 255)), on = V4(kAccent);
+        dl->AddRectFilled(ImVec2(sx, cy - sh * 0.5f), ImVec2(sx + sw, cy + sh * 0.5f),
+                          ImGui::ColorConvertFloat4ToU32(ImVec4(Lerp(off.x, on.x, k), Lerp(off.y, on.y, k), Lerp(off.z, on.z, k), 1)), sh * 0.5f);
+        dl->AddCircleFilled(ImVec2(sx + sh * 0.5f + (sw - sh) * k, cy), sh * 0.5f - S(2.5f), IM_COL32(244, 240, 238, 255), 20);
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rh + S(4)));
+
+        // timing: nudge earlier / later, and start listening again
+        p = ImGui::GetCursorScreenPos();
+        const float bd = S(28);
+        TextAt(dl, g_fText, ImVec2(p.x, p.y + (bd - g_fText->FontSize) * 0.5f - S(1)), kDim, "Timing");
+        float bx = p.x + S(64);
+        ImGui::SetCursorScreenPos(ImVec2(bx, p.y));
+        ImGui::BeginDisabled(!s.ly.enabled);
+        auto minus = [](ImDrawList* d, ImVec2 c, ImU32 col) { d->AddRectFilled(ImVec2(c.x - S(5), c.y - S(0.9f)), ImVec2(c.x + S(5), c.y + S(0.9f)), col); };
+        auto plus = [](ImDrawList* d, ImVec2 c, ImU32 col) { d->AddRectFilled(ImVec2(c.x - S(5), c.y - S(0.9f)), ImVec2(c.x + S(5), c.y + S(0.9f)), col);
+                                                              d->AddRectFilled(ImVec2(c.x - S(0.9f), c.y - S(5)), ImVec2(c.x + S(0.9f), c.y + S(5)), col); };
+        if (IconButton("##later", bd, minus, "Lyrics 0.1 s later")) { s.ly.offset = std::round((s.ly.offset - 0.1f) * 10) / 10; changed = true; }
+        const char* offTxt = Fmt("%+.1f s", s.ly.offset);
+        ImVec2 os = Measure(g_fMono, offTxt);
+        float vw = S(62);
+        TextAt(dl, g_fMono, ImVec2(bx + bd + (vw - os.x) * 0.5f, p.y + (bd - os.y) * 0.5f), std::abs(s.ly.offset) > 0.01f ? kText : kDim, offTxt);
+        ImGui::SetCursorScreenPos(ImVec2(bx + bd + vw, p.y));
+        if (IconButton("##earlier", bd, plus, "Lyrics 0.1 s earlier")) { s.ly.offset = std::round((s.ly.offset + 0.1f) * 10) / 10; changed = true; }
+        ImGui::SetCursorScreenPos(ImVec2(p.x + W - S(92), p.y));
+        if (PillButton("Re-sync##rs", ImVec2(S(92), bd))) sync::Resync();
+        Tip("Forget the timing learned for this song and listen for the vocals again.");
+        ImGui::EndDisabled();
+        ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + bd + S(4)));
+        if (s.ly.enabled && song && s.ly.autoSync) {
+            float c = sync::Confidence();
+            const char* t = c > 0 ? Fmt("auto-sync locked, %+.2f s, %d%% sure", sync::Offset(), (int)std::lround(c * 100)) : "auto-sync is listening for the vocals";
+            TextAt(dl, g_fMono, ImGui::GetCursorScreenPos(), kFaint, t);
+            ImGui::Dummy(ImVec2(W, g_fMono->FontSize + S(2)));
+        }
+    }
+
+    // ---- weather
+    FlyLabel("WEATHER");
+    {
+        const int cols = 5;
+        const float gap = S(6), tw = std::floor((W - gap * (cols - 1)) / cols), th = S(42);
+        int hover = -1;
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap, gap));
+        static float tick = 0;
+        tick += dtime;
+        for (int i = 0; i < kPresetCount; i++) {
+            if (i % cols) ImGui::SameLine();
+            const bool active = s.preset == i && s.userPreset.empty();
+            if (Tile(Fmt("##fp%d", i), "", g_builtin[i], active, false, ImVec2(tw, th), 11u + i * 7u, tick).clicked) {
+                s.ApplyPreset(i); changed = true;
+            }
+            if (ImGui::IsItemHovered()) hover = i;
+        }
+        ImGui::PopStyleVar();
+        int show = hover >= 0 ? hover : (s.userPreset.empty() ? s.preset : -1);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        if (show >= 0) {
+            TextAt(dl, g_fText, p, hover >= 0 ? kText : IM_COL32(255, 255, 255, 255), kPresetNames[show]);
+            float nx = Measure(g_fText, kPresetNames[show]).x + S(8);
+            ImGui::PushClipRect(ImVec2(p.x + nx, p.y), ImVec2(p.x + W, p.y + S(40)), true);
+            dl->AddText(g_fText, g_fText->FontSize * 0.82f, ImVec2(p.x + nx, p.y + S(2)), kDim, kPresetInfo[show]);
+            ImGui::PopClipRect();
+        } else {
+            TextAt(dl, g_fText, p, kText, s.userPreset.empty() ? "Custom weather" : s.userPreset.c_str());
+        }
+        ImGui::Dummy(ImVec2(W, g_fText->FontSize + S(6)));
+
+        // viewability: five steps from cinematic to easy reading
+        static const char* vn[5] = {"Full weather", "Cinematic", "Balanced", "Easy to read", "Barely there"};
+        int cur = std::clamp((int)std::lround(s.clarity * 4), 0, 4);
+        p = ImGui::GetCursorScreenPos();
+        TextAt(dl, g_fText, p, kDim, "Viewability");
+        ImVec2 cs = Measure(g_fText, vn[cur]);
+        TextAt(dl, g_fText, ImVec2(p.x + W - cs.x, p.y), kText, vn[cur]);
+        float ty = p.y + g_fText->FontSize + S(14);
+        const float x0 = p.x + S(8), x1 = p.x + W - S(8);
+        dl->AddRectFilled(ImVec2(x0, ty - S(1.5f)), ImVec2(x1, ty + S(1.5f)), IM_COL32(44, 47, 57, 255), S(2));
+        dl->AddRectFilled(ImVec2(x0, ty - S(1.5f)), ImVec2(x0 + (x1 - x0) * cur / 4.f, ty + S(1.5f)), kAccentDeep, S(2));
+        for (int i = 0; i < 5; i++) {
+            float x = x0 + (x1 - x0) * i / 4.f;
+            ImGui::SetCursorScreenPos(ImVec2(x - S(16), ty - S(14)));
+            ImGui::PushID(i);
+            if (ImGui::InvisibleButton("##vw", ImVec2(S(32), S(28)))) { s.clarity = i / 4.0f; changed = true; g_handEdit = true; }
+            bool hov = ImGui::IsItemHovered();
+            if (hov) { ImGui::SetMouseCursor(ImGuiMouseCursor_Hand); Tip(vn[i]); }
+            ImGui::PopID();
+            dl->AddCircleFilled(ImVec2(x, ty), i == cur ? S(7.5f) : hov ? S(5.5f) : S(4.5f), i == cur ? kAccent : i < cur ? kAccentDeep : IM_COL32(64, 68, 80, 255), 20);
+            if (i == cur) dl->AddCircleFilled(ImVec2(x, ty), S(2.6f), IM_COL32(255, 240, 236, 255), 12);
+        }
+        ImGui::SetCursorScreenPos(ImVec2(p.x, ty + S(18)));
+        TextAt(dl, g_fMono, ImVec2(p.x, ty + S(10)), kFaint, "more weather");
+        ImVec2 rs = Measure(g_fMono, "easier to read");
+        TextAt(dl, g_fMono, ImVec2(p.x + W - rs.x, ty + S(10)), kFaint, "easier to read");
+        ImGui::Dummy(ImVec2(W, S(16)));
+    }
+
+    // ---- footer
+    {
+        float bh = S(34);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float y = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y - S(14) - bh;
+        dl->AddRectFilled(ImVec2(ImGui::GetWindowPos().x, y - S(12)), ImVec2(ImGui::GetWindowPos().x + ImGui::GetWindowSize().x, y - S(11)), kLine);
+        ImGui::SetCursorScreenPos(ImVec2(p.x, std::max(p.y, y)));
+        float half = (W - S(8)) * 0.5f;
+        if (PillButton(paused ? "Resume weather##pz" : "Pause weather##pz", ImVec2(half, bh))) { paused = !paused; changed = true; }
+        Tip("Ctrl+Alt+W pauses and resumes from anywhere.");
+        ImGui::SameLine(0, S(8));
+        if (PillButton("All settings##st", ImVec2(half, bh), true)) g_flyOpenSettings = true;
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+    g_searching = keepSearch;
+}
+
 void SetupContext() {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -1293,8 +1779,8 @@ bool Init() {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"overcast.settings";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hIcon = AppIcon(32);
-    wc.hIconSm = AppIcon(16);
+    wc.hIcon = AppIcon(GetSystemMetrics(SM_CXICON));
+    wc.hIconSm = AppIcon(GetSystemMetrics(SM_CXSMICON));
     RegisterClassExW(&wc);
     g_sc = GetDpiForSystem() / 96.0f;
     int w = (int)S(920), h = (int)S(680);
@@ -1303,6 +1789,9 @@ bool Init() {
     h = std::min(h, (int)(work.bottom - work.top) - (int)S(40));
     g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"overcast", WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX,
                              work.right - w - (int)S(24), work.bottom - h - (int)S(24), w, h, nullptr, nullptr, wc.hInstance, nullptr);
+    // the taskbar button and Alt+Tab ask the window first: give it the icon outright, not only through its class
+    SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, (LPARAM)AppIcon(GetSystemMetrics(SM_CXICON)));
+    SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, (LPARAM)AppIcon(GetSystemMetrics(SM_CXSMICON)));
     BOOL dark = TRUE;
     DwmSetWindowAttribute(g_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
     COLORREF cap = RGB(13, 14, 17);
@@ -1320,6 +1809,7 @@ bool Init() {
 
     SetupContext();
     ImGui_ImplWin32_Init(g_hwnd);
+    g_uiDevice = g_gpu.device.Get();
     ImGui_ImplDX11_Init(g_gpu.device.Get(), g_gpu.ctx.Get());
     return true;
 }
@@ -1335,10 +1825,35 @@ void Show() {
     g_visible = true;
 }
 void Toggle() { if (g_visible && !IsIconic(g_hwnd)) { ShowWindow(g_hwnd, SW_HIDE); g_visible = false; } else Show(); }
+void ToggleFlyout(HWND trayWnd, UINT trayId) {
+    if (g_flyVisible) { FlyHide(); return; }
+    if (g_flyHiddenAt >= 0 && NowSeconds() - g_flyHiddenAt < 0.25) return;   // this click is what closed it
+    if (!g_fly && !FlyInit()) return;
+    FlyPlace(trayWnd, trayId);
+    SetForegroundWindow(g_fly);
+    g_flyVisible = true;
+}
+bool FlyoutVisible() { return g_flyVisible; }
 
 namespace { void Frame(Settings& s, bool& changed, float fps, bool& paused); }
 
 void Render(Settings& s, bool& changed, float fps, bool& paused) {
+    if (g_flyVisible && g_flyCtx) {
+        ImGuiContext* prev = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(g_flyCtx);
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        FlyFrame(s, changed, paused, g_gpu.device.Get());
+        ImGui::Render();
+        float clear[4] = {13 / 255.f, 14 / 255.f, 17 / 255.f, 1};
+        g_gpu.ctx->OMSetRenderTargets(1, g_flyRtv.GetAddressOf(), nullptr);
+        g_gpu.ctx->ClearRenderTargetView(g_flyRtv.Get(), clear);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        g_flySwap->Present(0, 0);
+        ImGui::SetCurrentContext(prev);
+        if (g_flyOpenSettings) { g_flyOpenSettings = false; FlyHide(); Show(); }
+    }
     if (!g_visible || !g_hwnd || IsIconic(g_hwnd)) return;
     if (g_resizeW) {
         g_rtv.Reset();
@@ -1460,6 +1975,15 @@ void Frame(Settings& s, bool& changed, float fps, bool& paused) {
 
 void Shutdown() {
     if (!ImGui::GetCurrentContext()) return;
+    if (g_flyCtx) {
+        ImGuiContext* main = ImGui::GetCurrentContext();
+        ImGui::SetCurrentContext(g_flyCtx);
+        ImGui_ImplDX11_Shutdown();
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext(g_flyCtx);
+        g_flyCtx = nullptr;
+        ImGui::SetCurrentContext(main);
+    }
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
@@ -1504,7 +2028,7 @@ int RunSnapshot(int argc, wchar_t** argv) {
     std::wstring out, search, keys;
     int page = -1, W = 900, H = 640, mx = -1, my = -1;
     float scale = 1;
-    bool adv = false, load = false, click = false, rclick = false, ctrl = false;
+    bool adv = false, load = false, click = false, rclick = false, ctrl = false, fly = false;
     bool any = false;
     for (int i = 1; i < argc; i++) {
         std::wstring a = argv[i];
@@ -1521,6 +2045,7 @@ int RunSnapshot(int argc, wchar_t** argv) {
         else if (a == L"--ui-rclick") rclick = true;
         else if (a == L"--ui-ctrl") ctrl = true;
         else if (a == L"--ui-keys") keys = next();
+        else if (a == L"--ui-flyout") { fly = true; W = (int)kFlyW; H = (int)kFlyH; }   // the tray flyout instead (with --demo: a song)
         else if (a == L"--ui-mouse") { mx = _wtoi(next().c_str()); my = _wtoi(next().c_str()); }
     }
     if (!any) return -1;
@@ -1549,6 +2074,7 @@ int RunSnapshot(int argc, wchar_t** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)pw, (float)ph);
     io.DeltaTime = 1.0f / 60;
+    g_uiDevice = dev.Get();
     ImGui_ImplDX11_Init(dev.Get(), ctx.Get());
     io.AddFocusEvent(true);
 
@@ -1578,7 +2104,7 @@ int RunSnapshot(int argc, wchar_t** argv) {
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
         bool changed = false;
-        Frame(s, changed, 144.0f, paused);
+        if (fly) FlyFrame(s, changed, paused, dev.Get()); else Frame(s, changed, 144.0f, paused);
         ImGui::Render();
         float clear[4] = {13 / 255.f, 14 / 255.f, 17 / 255.f, 1};
         ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
@@ -1599,8 +2125,10 @@ int RunSnapshot(int argc, wchar_t** argv) {
     return ok ? 0 : 3;
 }
 
-// The app icon is drawn in code: a pale cloud with three red drops on a dark round tile.
+// The app icon: the one built into the exe (res/overcast.ico). If that cannot be loaded, a simple cloud drawn here.
 HICON AppIcon(int size) {
+    // the icon built into the exe (res/overcast.rc); the drawn one below is only a fallback
+    if (HICON h = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)) return h;
     const int ss = 4, n = size * ss;                   // supersampled, then averaged down
     std::vector<float> a(n * n * 4, 0.0f);
     auto put = [&](int x, int y, float r, float g, float b) { float* p = &a[(y * n + x) * 4]; p[0] = r; p[1] = g; p[2] = b; p[3] = 1; };
