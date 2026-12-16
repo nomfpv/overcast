@@ -1,3 +1,5 @@
+<img src="docs/media/icon.png" alt="overcast icon: a pixel-art rain cloud with the Triforce, a music note and falling rupees" width="96" align="right">
+
 # overcast
 
 **Rain, snow and storms on the glass of your desktop, and song lyrics that move with the music.**
@@ -24,7 +26,7 @@ All pictures and animations in this README were rendered by overcast itself, off
 
 - **Rain, snow, lightning and wind**, each with its own sliders (amount, speed, streak length, splashes, flake size, gusts, fog banks, overcast dimming, vignette).
 - **Rain on glass.** A pane of water sits between you and the desktop. Drops cling, merge, run and leave trails of beads; they refract the desktop behind them, with dark rims, glints, colour fringes and depth shading. Condensation can fog the pane, and your cursor wipes it clear (it slowly grows back).
-- **Nine built-in presets:** Drizzle, Study rain, Rain on glass, Downpour, Thunderstorm, Window seat, Foggy morning, Snowfall, Blizzard. Your own settings can be saved as named presets.
+- **Ten built-in presets:** Drizzle, Study rain, Rain on glass, Downpour, Thunderstorm, Window seat, Foggy morning, Snowfall, Blizzard, and Lyrics only (no weather at all, just the lyrics over a clear desktop). Your own settings can be saved as named presets.
 - **Windows as roofs.** Rain splashes on the tops of your windows and the taskbar, and snow piles up on them. Optional, and the focused window can be kept clear.
 - **Viewability.** One control, from "Full weather" to "Barely there", that thins everything that hides the desktop (dimming, fog, blur, distortion) and keeps the motion.
 - **Sound.** Rain, wind, thunder, hail and blizzard loops with volume sliders, if you provide the recordings (see [Sounds](#sounds)).
@@ -35,7 +37,7 @@ All pictures and animations in this README were rendered by overcast itself, off
 - **Works with any player that reports to the Windows media controls** (Spotify, browsers, anything with media keys). overcast reads the title, artist, album, cover and position from the Windows media session.
 - **Time-synced lyrics from several sources,** with word timing where a source has it (LRC, enhanced LRC, YRC, KRC and LRCLIB lyricsfile formats are understood). Sections (verse, pre-chorus, chorus, bridge), repeated choruses, ad-libs and instrumental breaks are detected from the text.
 - **Follows seeks at once** for players that report their position. The song clock is learned per player, because players differ a lot in how often and how accurately they report.
-- **Listening-based fine sync.** overcast listens to the audio that is playing (every app except itself) and nudges the lyric clock until the words land on the singing. Learned corrections are remembered per song. There is also a manual offset.
+- **Listening-based fine sync.** overcast listens to the audio that is playing (every app except itself) and nudges the lyric clock until the words land on the singing. Learned corrections are remembered per song; "Re-sync lyrics" forgets them for the playing song and listens again. There is also a manual offset, which the tray flyout nudges in 0.1 s steps.
 - **Beat and tempo tracking,** with detection of build-ups, breakdowns and the moment the kick comes back (the "drop"). The lyric layer and the weather both react to it.
 - **Slowed and sped-up versions** (titles such as "slowed", "sped up", "nightcore") are recognised and the original song's lyrics are rescaled in time to match.
 - **Styles chosen from the song.** There are 12 art directions (Neon Night, Editorial, Brutalist, Cold Minimal, Warm Analogue, Dream, Hyper, Terminal, Handwritten, Mono Punk, Sunset Pop, Velvet). In automatic mode one is picked to fit each song from its lyrics and character; a "variety" slider decides how far it may stray, or you can pin one by hand. The accent colour can be taken from the album art.
@@ -51,7 +53,7 @@ These are facts from the code and from offscreen test runs, not benchmarks on yo
 - The glass simulation runs on a worker thread beside the GPU work.
 - The window tracker does not scan every frame: it rescans when Windows reports that a window moved, opened, closed or changed focus, with a 100 ms safety scan.
 - Frames are paced to the refresh rate of the fastest monitor; a frame-rate cap (120, 60 or 30 fps) is available.
-- The overlay pauses itself while a fullscreen app has the focus (optional).
+- The overlay pauses itself while a fullscreen app has the focus (optional), and always while the PC is locked, asleep or the display is off.
 - In an offscreen 2560x1440 test render of the "Rain on glass" preset the frame loop averaged about 3 ms of CPU time per frame. The app logs its own per-stage frame timing to `%APPDATA%\overcast\log.txt`, so you can check on your own hardware.
 
 ---
@@ -115,7 +117,9 @@ No installer wanted? `overcast-<version>-portable.zip` holds the same files: unz
 
 overcast lives in the system tray.
 
-- **Left-click the tray icon** to open or close the settings window. **Right-click** for a menu: Settings, Weather (the nine presets and your saved ones), Viewability, Pause, Quit.
+- **Left-click the tray icon** for the quick panel: the song that is playing (cover, title, artist, progress), how the lyrics are doing, a switch to show or hide them, lyric timing earlier or later, Re-sync, the ten weather presets, viewability, pause and the way to all settings. It closes when you click elsewhere or press Esc.
+- **Right-click** for a short menu: Settings, Pause weather, Show lyrics, Re-sync lyrics, Quit.
+- **Double-click** the tray icon to open the settings window.
 - **Ctrl + Alt + W** pauses and resumes the weather.
 - Running the exe a second time opens the settings of the running copy instead of starting another.
 
@@ -171,7 +175,8 @@ The normal start takes no arguments. These modes render offscreen or run a check
 
 | Option | What it does |
 | --- | --- |
-| `--snapshot out.png` | Render the weather to a PNG and exit. Takes `--seconds N`, `--preset N` (0-8), `--frames N --every S`, `--viewability V`, `--strike-at S`, `--fixed-step`, `--no-lyrics`. |
+| `--snapshot out.png` | Render the weather to a PNG and exit. Takes `--seconds N`, `--preset N` (0-9), `--frames N --every S`, `--viewability V`, `--strike-at S`, `--fixed-step`, `--no-lyrics`. |
+| `--ui-snapshot out.png` | Draw the settings window offscreen to a PNG and exit. Takes `--ui-tab N`, `--ui-width W --ui-height H`, `--ui-scale S`, `--ui-search text`, `--ui-adv`, and `--ui-flyout` for the tray panel instead. |
 | `--background img` | With `--snapshot`: use a picture instead of the desktop as the backdrop. |
 | `--demo [calm\|mid\|hard]` | Drive the lyric layer from a built-in song. `--demo-start S` picks the moment, `--demo-song N` one of 10 built-in songs in different genres and languages. |
 | `--lyrics-test "artist" "title"` | Fetch lyrics and log what was found. |
