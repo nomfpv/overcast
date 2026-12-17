@@ -200,3 +200,4 @@ struct Settings {
 
 extern const char* kPresetNames[];
 extern const int kPresetCount;
+constexpr int kLyricsOnlyPreset = 9;   // "Lyrics only": nothing may add weather on top of it (song, live weather, storm fronts)

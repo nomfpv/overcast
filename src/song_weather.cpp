@@ -13,7 +13,7 @@ constexpr Target kSnow  {0.0f, 0.55f, 0.0f, 0.0f, 0.12f, 0.30f, 0.12f, 0.20f, 0.
 constexpr Target kClear {0.0f, 0.0f, 0.0f, 0.0f, 0.04f, 0.08f, 0.0f, 0.02f, 0.05f, 0.04f};
 // a wintry song that gets loud: driven snow; a calm, dreamy one: still mist
 constexpr Target kBlizzard {0.0f, 1.0f, 0.0f, 0.0f, 0.75f, 1.0f, 0.30f, 0.35f, 0.05f, 0.30f};
-constexpr Target kMist     {0.05f, 0.0f, 0.0f, 0.0f, 0.03f, 0.05f, 0.12f, 0.70f, 0.30f, 0.35f};
+constexpr Target kMist     {0.05f, 0.0f, 0.0f, 0.0f, 0.03f, 0.05f, 0.12f, 0.0f, 0.30f, 0.20f};   // still and soft, but no condensation over the screen
 constexpr int kTargets = 6;
 const Target* kAll[kTargets] = {&kRain, &kStorm, &kSnow, &kClear, &kBlizzard, &kMist};
 
@@ -55,6 +55,10 @@ Moments Apply(Settings& eff, bool on, bool playing, const MusicState& ms, float 
         // dreamy: very calm and not sad, neither wintry nor sunny
         tMist = sm.valid ? Clamp01(calm * 1.4f - 0.5f) * (1 - sm.sad) * (1 - tSnow - tBliz) * (1 - tClear) * 0.8f : 0.0f;
         tRain *= 1 - tMist;
+        // a rain preset stays rain: a wintry song deepens it (soft rain, or a storm when loud) instead of mixing in snow
+        const float rainy = Clamp01((eff.rain - 0.2f) * 3.0f);
+        tRain += tSnow * rainy; tStorm += tBliz * rainy;
+        tSnow *= 1 - rainy; tBliz *= 1 - rainy;
         float sum = tRain + tStorm + tSnow + tClear + tBliz + tMist;
         if (sum > 1) { tRain /= sum; tStorm /= sum; tSnow /= sum; tClear /= sum; tBliz /= sum; tMist /= sum; }
     }

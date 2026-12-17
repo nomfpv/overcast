@@ -87,6 +87,11 @@ void CS_Snow(uint id : SV_DispatchThreadID) {
     if (id >= 24000) return;
     Particle q = gSnowRW[id];
     bool active = id < gSnowActive;
+    if (!active && q.v.z >= 0) {
+        // the snow stopped (or thinned): flakes no longer wanted melt away within a few seconds, not a whole fall
+        uint ks = id * 747796405u + asuint(gTime) * 2891336453u;
+        if (Rand(ks) < gDt * 1.6) { q.v.z = -1; q.p.y = -1e5; gSnowRW[id] = q; return; }
+    }
     if (q.v.z < 0) {
         if (active) SpawnFlake(id, q, true);
         gSnowRW[id] = q;

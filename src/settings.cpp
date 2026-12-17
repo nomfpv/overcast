@@ -264,7 +264,10 @@ void Settings::EaseWeather(const Settings& target, float dt) {
             float& v = this->*(fd.f);
             const float t = target.*(fd.f);
             v = Approach(v, t, std::max(fd.rate, 0.55f), dt);
-            const float step = 0.06f * (fd.hi - fd.lo) * dt;
+            // snow clears quickly when it stops (it lingered for ages); everything else keeps its pace
+            const bool fastOut = (fd.f == &Settings::snow || fd.f == &Settings::snowPile) && t < v;
+            if (fastOut) v = Approach(v, t, 1.8f, dt);
+            const float step = (fastOut ? 0.25f : 0.06f) * (fd.hi - fd.lo) * dt;
             v = std::abs(t - v) <= step ? t : v + (t > v ? step : -step);
         }
     clarity = Approach(clarity, target.clarity, 4.0f, dt);
@@ -401,14 +404,14 @@ void Settings::ApplyPreset(int i) {
         reflect = 0.5f; rain = 0.15f; glass = 0.9f; dropSize = 0.65f; roundness = 0.3f; shading = 0.8f; fog = 0; mist = 0; storm = 0; wind = 0.05f;
         darkness = 0.12f; break;
     case 3: // Downpour
-        reflect = 0.7f; rain = 0.95f; rainSpeed = 0.8f; rainLength = 0.7f; splashes = 1; glass = 0.8f; fog = 0; mist = 0; haze = 0.18f; storm = 0.15f; stormClouds = 0;
+        reflect = 0.7f; rain = 0.95f; rainSpeed = 0.8f; rainLength = 0.7f; splashes = 1; glass = 0.8f; fog = 0; mist = 0; haze = 0.18f; storm = 0; stormClouds = 0;
         wind = 0.35f; gusts = 0.7f; darkness = 0.3f; vignette = 0.45f; break;
     case 4: // Thunderstorm
         reflect = 0.75f; rain = 0.85f; rainSpeed = 0.85f; rainLength = 0.75f; glass = 0.7f; fog = 0; mist = 0; haze = 0.12f; storm = 0.85f; stormClouds = 0.9f; lightning = 1;
         wind = 0.45f; gusts = 0.9f; darkness = 0.42f; vignette = 0.55f; break;
     case 5: // Window seat: the world goes soft behind a wet pane
         reflect = 0.6f; rain = 0.3f; rainSpeed = 0.5f; glass = 0.9f; dropSize = 0.7f; roundness = 0.35f; shading = 0.85f; specular = 0.65f; fog = 0.3f; mist = 0.35f;
-        focus = 0.3f; storm = 0.08f; wind = 0.08f; darkness = 0.24f; vignette = 0.5f; break;
+        focus = 0.3f; storm = 0; wind = 0.08f; darkness = 0.24f; vignette = 0.5f; break;
     case 6: // Foggy morning
         reflect = 0.3f; rain = 0.04f; glass = 0.3f; dropSize = 0.4f; fog = 0.6f; fogRegrow = 0.6f; mist = 0.45f; haze = 0.75f; storm = 0; wind = 0.05f; gusts = 0.1f;
         darkness = 0.06f; vignette = 0.2f; break;
@@ -418,9 +421,10 @@ void Settings::ApplyPreset(int i) {
     case 8: // Blizzard
         reflect = 0; rain = 0; glass = 0; fog = 0.35f; mist = 0.1f; haze = 0.4f; storm = 0; stormClouds = 0; snow = 1.0f; snowSize = 0.4f; snowPile = 0.9f; wind = 0.85f; gusts = 1.0f;
         darkness = 0.25f; vignette = 0.5f; break;
-    case 9: // Lyrics only: no weather at all, the words move over a clear desktop
-        rain = 0; splashes = 0; glass = 0; mist = 0; fog = 0; dirt = 0; focus = 0; haze = 0; storm = 0; snow = 0; snowPile = 0;
-        wind = 0; gusts = 0; darkness = 0; vignette = 0; reflect = 0;
+    case 9: // Lyrics only: no weather at all, the words move over a clear desktop and mirror in the sill
+        rain = 0; splashes = 0; glass = 0; mist = 0; fog = 0; fogRegrow = 0; dirt = 0; focus = 0; haze = 0; groundFog = 0; storm = 0; stormClouds = 0;
+        lightning = 0; snow = 0; snowPile = 0; hail = 0; leaves = 0; aurora = 0; sun = 0;
+        wind = 0; gusts = 0; darkness = 0; vignette = 0; reflect = 0.6f;
         ly.enabled = true; break;
     case 10: // Hail: pellets bouncing off the window tops over a hard rain
         reflect = 0.5f; rain = 0.35f; rainSpeed = 0.7f; rainLength = 0.5f; hail = 0.7f; hailSize = 0.55f; glass = 0.35f; dropSize = 0.35f; mist = 0;
@@ -433,7 +437,7 @@ void Settings::ApplyPreset(int i) {
         darkness = 0.04f; vignette = 0.2f; groundFog = 0.85f; fogClearing = 0.5f; sun = 0.7f; sunHeight = 0.1f; break;
     case 13: // Midnight rain: deep nocturnal gloom, steady rain, glossy dark reflections, moody cloud deck
         reflect = 0.85f; rain = 0.58f; rainSpeed = 0.62f; rainLength = 0.6f; splashes = 0.8f; glass = 0.72f; dropSize = 0.58f;
-        roundness = 0.32f; shading = 0.85f; specular = 0.72f; fog = 0; mist = 0; haze = 0.16f; storm = 0.18f; stormClouds = 0;
+        roundness = 0.32f; shading = 0.85f; specular = 0.72f; fog = 0; mist = 0; haze = 0.16f; storm = 0; stormClouds = 0;
         wind = 0.18f; gusts = 0.45f; darkness = 0.58f; vignette = 0.68f; break;
     case 14: // Neon drizzle: wet glass that mirrors screen colours, light drifting drizzle, punchy glints
         reflect = 0.95f; rain = 0.22f; rainSpeed = 0.45f; rainLength = 0.42f; splashes = 0.5f; glass = 0.85f; dropSize = 0.68f;

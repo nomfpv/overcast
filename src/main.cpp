@@ -328,7 +328,7 @@ void RunFrame() {
         // live weather first: per-app rules, the focus timer and the battery saver all win over it
         static Settings live;
         live = g_settings;
-        liveweather::Apply(g_settings, live);
+        if (g_settings.preset != kLyricsOnlyPreset) liveweather::Apply(g_settings, live);
         appfeat::Effective(live, g_run, g_tracker.foregroundExe, &appPaused);
         appfeat::SetRecentApps(g_tracker.recentExes, g_tracker.foregroundExe);
     } else g_run = g_settings;

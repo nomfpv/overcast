@@ -1381,10 +1381,13 @@ const char* kPresetInfo[] = {
     "ice pellets bouncing off window tops and the taskbar, over hard rain",
     "the sun breaks through: light shafts, a rainbow, glints on the drops that are left",
     "low fog along the ground and a low warm sun, burning off slowly",
-    "deep midnight rain, dark glossy reflections and rolling storm clouds",
+    "deep midnight rain and dark glossy reflections",
     "light drifting drizzle over a dark wet pane mirroring neon desktop colours",
     "quiet winter night snowfall with deep dusk light and soft condensation",
+    "leaves torn off the trees and driven by gusty wind, showers and distant thunder",
+    "a clear cold night, the aurora folding across the sky, a few slow flakes",
 };
+static_assert(sizeof kPresetInfo / sizeof kPresetInfo[0] == 18, "one description per built-in preset (kPresetCount)");
 
 // One line under the preset tiles: what the chosen preset is, or what you are pointing at, and whether the weather
 // has been changed from it since.
@@ -1545,7 +1548,7 @@ void PageWeather(Settings& s, bool& ch, bool& wt) {
     ch |= Toggle("rolling storm fronts", &s.stormFronts, "Weather slowly cycles through calm lulls, building wind and clouds, heavy squalls, and sunlit clearing breaks.");
     Section("STORM", true);
     ImGui::BeginDisabled(dimOk && s.storm <= 0.01f);
-    wt |= Slider("flash brightness", &s.lightning, 0, 1, U_PCT, "How bright a lightning flash is. On HDR screens it goes above normal white.");
+    wt |= Slider("flash brightness", &s.lightning, 0, 2, U_PCT, "How bright a lightning flash is. On HDR screens it goes above normal white.");
     ch |= Slider("window shadows", &s.windowShadows, 0, 1, U_PCT, "In a flash, every window casts a soft shadow across what is behind it, away from the bolt. 0 = off.");
     ch |= Slider("thunder shakes the glass", &s.thunderShake, 0, 1, U_PCT, "A close strike rattles the pane: resting drops start to run and the sill ripples. Distant strikes do nothing. 0 = off.");
     ImGui::EndDisabled();

@@ -302,7 +302,7 @@ void Apply(const Settings& user, Settings& run) {
     // Reset weather channels to neutral baseline, then map live WMO conditions cleanly
     run.rain = 0; run.snow = 0; run.hail = 0; run.storm = 0; run.stormClouds = 0;
     run.glass = 0; run.mist = 0.05f; run.fog = 0.05f; run.haze = 0; run.groundFog = 0;
-    run.sun = 0; run.reflect = 0.1f;
+    run.sun = 0; run.reflect = 0.1f; run.leaves = 0; run.aurora = 0;
 
     const float cloudK = Clamp01(d.cloudPct / 100.0f);
     const float windK = Clamp01(d.windKmh / 55.0f);

@@ -40,7 +40,8 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
     // Crossfade every parameter so preset changes roll in like real weather.
     songweather::Undo(eff);   // take off the song's blend before easing toward the user's settings
     Settings target = s;
-    if (s.stormFronts) {
+    const bool lyricsOnly = s.preset == kLyricsOnlyPreset;
+    if (s.stormFronts && !lyricsOnly) {
         // Organic ~4.5-minute storm-front cycle: calm lull -> building squall -> peak storm -> clearing sun break
         frontPhase_ = std::fmod(frontPhase_ + dt / 270.0, 1.0);
         float p = (float)frontPhase_;
@@ -122,7 +123,7 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
     musicSlow_ = Approach(musicSlow_, have ? level : 0.0f, 0.25f, fdt);           // ~4 s: fog breathing
     {   // song picks the weather (opt-in): blends the weather toward the song's mood; section / drop moments
         static const bool swArg = TestArg(L"--song-weather", 0) > 0;
-        const auto mo = songweather::Apply(eff, s.songWeather || swArg, have, ms, level, m, s.ly.choreo, fdt);
+        const auto mo = songweather::Apply(eff, (s.songWeather || swArg) && !lyricsOnly, have, ms, level, m, s.ly.choreo, fdt);
         musicGust_ += mo.gust;
         if (mo.strike > 0 && eff.storm > 0.02f && time > musicStrikeAfter_) { musicStrikeAt_ = time; musicStrikeStrength_ = mo.strike; }
     }
@@ -135,7 +136,7 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
     const float lull = 1 - 0.4f * Clamp01(ms.breakdown) * Clamp01(m * 1.5f);
     musicRain *= lull;
     musicGust_ = Approach(musicGust_, m * eff.mwWind * (musicLevel_ * 1.5f + ms.drop * 1.2f) * lull, 1.5f, fdt);
-    musicFog = std::clamp(1 + m * eff.mwFog * (musicSlow_ - 0.15f) * 1.2f, 0.85f, 1.8f);
+    musicFog = 1.0f;   // fog no longer pulses with the music: it read as a throbbing smear over the screen
     musicVocal_ = Approach(musicVocal_, have ? ms.vocal * level : 0.0f, 6.0f, fdt);
     musicLight = 1 + m * eff.mwLight * musicVocal_ * 0.9f;                         // the sung word brightens its own light
     if (have && ms.kicks != lastKicks_) {
@@ -230,7 +231,7 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
     hasSnowLedges = eff.snow > 0.01f || time - lastSnowAt_ < (rainNowSky > 0.1f ? 600.0 : 1500.0);
     rainPhase += dt * (0.45 + rainNowSky);
     hazeOff += dt * (0.011 * (std::fabs(windNow) > 0.02f ? windNow : (windNow >= 0 ? 0.15f : -0.15f)) * 2.5);
-    float curFrost = Clamp01((eff.snow - 0.02f) * 4.0f) * Clamp01(0.3f + eff.fog * 2.5f);
+    float curFrost = Clamp01((eff.snow - 0.02f) * 4.0f) * Clamp01(0.3f + eff.fog * 2.5f) * (1.0f - Clamp01((eff.rain - 0.05f) * 5.0f));   // no frost in the rain
     float frostDrop = std::max(0.0f, frostPrev - curFrost);
     frostPrev = curFrost;
     frostMelt = Approach(frostMelt, frostDrop > 1e-4f ? Clamp01(frostDrop / std::max(fdt, 1e-3f) * 2.5f) : (rainNowSky > 0.1f && curFrost > 0.02f ? 0.6f : 0.0f), 1.5f, fdt);
@@ -747,7 +748,8 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     }
     float cvx = 0, cvy = 0;
     const float v = Clamp01(s.clarity);
-    const float frostVal = Clamp01((s.snow - 0.02f) * 4.0f) * Clamp01(0.3f + s.fog * 2.5f) * (1.0f - v) * (1.0f - v);
+    // frost needs dry cold: a wintry song blended into a rain preset, or sleet, must not ice the pane over a downpour
+    const float frostVal = Clamp01((s.snow - 0.02f) * 4.0f) * Clamp01(0.3f + s.fog * 2.5f) * (1.0f - Clamp01((s.rain - 0.05f) * 5.0f)) * (1.0f - v) * (1.0f - v);
     // breathing on the glass: middle mouse held
     const bool breathHeld = s.breath && s.cursorInteracts && onThis && (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
     breathT_ = breathHeld ? 10.0f : std::max(0.0f, breathT_ - fdt);
@@ -1003,7 +1005,9 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     // visible windows on this monitor, front to back: shadows, depth layers, sunlit & wet bezels
     WinCB wc{};
     wc.shadow = s.windowShadows; wc.depth = s.windowDepth;
-    wc.foggedLyrics = (lyrics && strcmp(kinetic::CurrentLook().direction, "Fogged Glass") == 0) ? 1.0f : 0.0f;
+    // the Fogged Glass look used to breathe its own fog around the words whatever the weather was set to; it keeps
+    // its type style, but never puts fog on the screen the user did not ask for
+    wc.foggedLyrics = 0.0f;
     {
         // living Fogged Glass: each sung word leaves a little water on the pane under it, now and then enough to run
         float sung[8 * 3];
