@@ -6,10 +6,12 @@
 #include "audio.h"
 #include "lyrics.h"
 #include "media.h"
+#include "fontmatch.h"
 #include "kinetic.h"
 #include "textfx.h"
 #include "analyzer.h"
 #include "sync.h"
+#include "songprint.h"
 #include "beat.h"
 #include "lyric_sfx.h"
 #include "snowman.h"
@@ -27,6 +29,7 @@
 #pragma comment(lib, "winmm.lib")
 
 bool SaveSnapshot(Overlay& o, const std::wstring& path);
+extern bool g_overlayRebuild;
 extern bool g_snapshotMode;
 
 // ---------------------------------------------------------------- utilities
@@ -112,6 +115,8 @@ namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kModalTimer = 7;
 void RunFrame();
+const bool g_noWindowsTest = TestArg(L"--no-windows", 0) > 0;   // test runs: no cursor, icons or windows of this desktop
+
 void DoAction(int action);
 enum { ID_SETTINGS = 100, ID_PAUSE, ID_QUIT, ID_RESYNC, ID_LYRICS };
 
@@ -265,6 +270,8 @@ void DoAction(int action) {
     case kToggleLyrics: g_settings.ly.enabled = !g_settings.ly.enabled; g_saveAt = NowSeconds() + 1.0; break;
     case kTogglePause: g_paused = !g_paused; break;
     case kSaveClip: g_clipRequested = true; break;
+    case kSummonStorm: g_sky.stormUntil = g_sky.time + 60.0; LOG("hotkey: storm summoned for 60 s"); break;
+    case kSqueegee: g_sky.squeegeeSerial++; break;
     }
 }
 
@@ -318,20 +325,35 @@ void RunFrame() {
         appfeat::SyncHotkeys(g_settings);
         int sp = appfeat::ScheduleTick(g_settings);
         if (sp >= 0) { g_settings.ApplyPreset(sp); g_saveAt = now + 1.0; }
-        appfeat::Effective(g_settings, g_run, g_tracker.foregroundExe, &appPaused);
-        liveweather::Apply(g_settings, g_run);
+        // live weather first: per-app rules, the focus timer and the battery saver all win over it
+        static Settings live;
+        live = g_settings;
+        liveweather::Apply(g_settings, live);
+        appfeat::Effective(live, g_run, g_tracker.foregroundExe, &appPaused);
         appfeat::SetRecentApps(g_tracker.recentExes, g_tracker.foregroundExe);
     } else g_run = g_settings;
+    // a summoned storm: rolls in over 6 s, rages, and eases back to the preset over the last 15 s of its minute
+    {
+        float k = 0;
+        double left = g_sky.stormUntil - g_sky.time;
+        if (left > 0) k = Clamp01((float)(60.0 - left) / 6.0f) * Clamp01((float)left / 15.0f);
+        if (k > 0) {
+            auto up = [&](float& v, float to) { v = std::max(v, v + (to - v) * k); };
+            up(g_run.storm, 0.85f); up(g_run.rain, 0.85f); up(g_run.stormClouds, 0.9f); up(g_run.darkness, 0.45f);
+            g_run.wind = g_run.wind + ((g_run.wind >= 0 ? 0.7f : -0.7f) - g_run.wind) * k * 0.6f;
+        }
+    }
     if (!g_snapshotMode && ui::TakeHandEdit()) g_sky.eff.EaseWeather(g_run, 1000.0f);   // a slider applies at once
     g_sky.Update(g_run, dt, (int)g_overlays.size());
     // Keep album-art / song-look colour tinting alive even when kinetic lyrics are turned off
     if (!g_settings.ly.enabled && g_settings.musicWeather > 0.01f && g_settings.mwLook > 0.01f)
         kinetic::UpdateLookOnly(now, (float)dt, g_run.ly);
     lap(0);
-    g_tracker.Update(dt, g_run.iconSnow && (g_run.snow > 0.01f || g_sky.snowWet > 0.01f));
+    g_tracker.Update(dt, g_run.iconSnow && g_sky.hasSnowLedges && !g_noWindowsTest);
     lap(1);
     POINT cursor;
     GetCursorPos(&cursor);
+    if (g_noWindowsTest) cursor = {-100000, -100000};
     // the "SDR content brightness" slider in Windows can move while we run, and no message says so: look again now and then
     static double nextWhiteCheck = 0;
     if (!g_snapshotMode && now > nextWhiteCheck) {
@@ -343,6 +365,7 @@ void RunFrame() {
             if (std::abs(pw - o->paperWhite) > 0.005f || hdr != o->hdrActive) {
                 LOG("overlay %d: paper white %.2f -> %.2f, HDR %s", o->index, o->paperWhite, pw, hdr ? "on" : "off");
                 o->paperWhite = pw; o->hdrActive = hdr;
+                o->panel = QueryPanel(o->monitor);   // HDR on/off changes what the output reports
             }
         }
     }
@@ -352,14 +375,22 @@ void RunFrame() {
     snowman::Update(dt, g_run, g_tracker, g_overlays, cursor, pauseAll);
     bool devLost = false;
     int nMon = (int)g_overlays.size();
+    Overlay* clipOv = nullptr;   // the snapshot hotkey takes the monitor under the cursor
+    if (g_clipRequested && !g_overlays.empty()) {
+        clipOv = g_overlays[0].get();
+        for (auto& o : g_overlays) if (PtInRect(&o->rect, cursor)) { clipOv = o.get(); break; }
+        clipOv->clipWanted = true;
+    }
     for (auto& o : g_overlays) {
         bool fs = fsAll && g_tracker.foregroundMonitor == o->monitor;
         o->Render(g_tracker, dt, cursor, g_paused || fs || sysPaused || appPaused, g_run, nMon);
         if (o->deviceLost) devLost = true;
     }
-    if (g_clipRequested && !g_overlays.empty()) {
+    if (clipOv) {
         g_clipRequested = false;
-        SaveSnapshot(*g_overlays[0], NextClipPath());
+        if (clipOv->clipSrv) SaveSnapshot(*clipOv, NextClipPath());
+        clipOv->clipSrv.Reset();
+        clipOv->clipWanted = false;
     }
     g_tracker.ClearSheds();
     lap(2);
@@ -374,6 +405,12 @@ void RunFrame() {
         lap(7);
     }
     HRESULT removed = g_gpu.device->GetDeviceRemovedReason();
+    // a monitor or GPU was plugged in or out: the DXGI factory's view of the outputs is stale; start over with a fresh one
+    static double factoryCheckAt = 0;
+    if (!g_snapshotMode && now > factoryCheckAt) {
+        factoryCheckAt = now + 2.0;
+        if (g_gpu.factory && !g_gpu.factory->IsCurrent()) { LOG("display adapters changed: rebuilding the GPU objects"); devLost = true; }
+    }
     if (FAILED(removed) || devLost) {
         LOG("GPU device removed/reset: 0x%08X — attempting recovery", (unsigned)removed);
         g_paceOutput.Reset();
@@ -386,6 +423,7 @@ void RunFrame() {
         Sleep(250);
         if (g_gpu.Init()) {
             g_text.Init();
+            kinetic::Init();
             if (!g_snapshotMode) { ui::Init(); ui::SetModalTick([] { RunFrame(); }); }
             BuildOverlays();
             LOG("GPU device recovered");
@@ -432,6 +470,9 @@ void BuildOverlays() {
         auto o = std::make_unique<Overlay>();
         if (o->Create(mons[i], (int)i, g_excludeFromCapture)) {
             g_tracker.ownWindows.push_back(o->hwnd);
+            o->panel = QueryPanel(mons[i]);
+            LOG("overlay %d: panel %.0f nits peak, %.0f nits full frame, black %.4f nits%s%s", (int)i, o->panel.peakNits, o->panel.fullNits,
+                o->panel.minNits, o->panel.oled ? ", OLED" : "", o->panel.wideGamut ? ", wide gamut" : "");
             if (!g_background.empty()) o->capture.LoadImageFile(g_background, o->paperWhite);
             g_overlays.push_back(std::move(o));
         }
@@ -523,7 +564,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (argc > 1 && std::wstring(argv[1]) == L"--lyrics-idle-probe") return lyrics::ProbeIdle();
     // --sync-test <audio> <lrc | "artist|title"> ...: offline lyric-sync harness (see sync.h), then exit
     if (int r = sync::RunTest(argc, argv); r >= 0) return r;
-    if (int r = media::RunTest(argc, argv); r >= 0) return r;   // --media-test [--out f.tsv]: scripted players through the song clock
+    if (int r = media::RunTest(argc, argv); r >= 0) return r;
+    if (int r = fontmatch::RunTest(argc, argv); r >= 0) return r;   // --font-test [--cover img] [--out f]   // --media-test [--out f.tsv]: scripted players through the song clock
     // --beat-test <audio> [--out f.tsv]: offline tempo / beat tracker check (see beat.h)
     if (int r = beat::RunTest(argc, argv); r >= 0) return r;
     // --ui-snapshot out.png [--ui-tab N ...]: the settings window drawn offscreen, no window, nothing else started (see ui.h)
@@ -633,7 +675,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (g_rebuild) { g_rebuild = false; BuildOverlays(); }
+        if (g_rebuild || g_overlayRebuild) { g_rebuild = false; g_overlayRebuild = false; BuildOverlays(); }
         RunFrame();
         if (g_snapshotMode && g_sky.time >= nextSnap && !g_overlays.empty()) {
             std::wstring p = snapPath;
@@ -666,6 +708,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     g_overlays.clear();
     media::Stop();
     lyrics::Stop();
+    sync::Shutdown();
+    songprint::Shutdown();
     analyzer::Stop();
     kinetic::Shutdown();
     g_text.Shutdown();

@@ -36,6 +36,9 @@ std::string g_city;
 bool g_forceRefresh = false;
 std::string g_status = "Off.";
 LiveData g_data;
+std::mutex g_reqMu;
+HINTERNET g_activeReq = nullptr;   // the request in flight: Stop closes it, which aborts a blocking send or read at once
+int g_failures = 0;                // failed fetches in a row: the retry backs off 15 s, 30 s, 1 min, 5 min, 15 min
 
 // Cached geocoding result so we don't re-geocode the same city every 15 minutes
 std::string g_geoCity;
@@ -62,6 +65,11 @@ bool HttpGet(const wchar_t* host, const std::wstring& path, std::string& body) {
     HINTERNET con = WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
     if (!con) { WinHttpCloseHandle(ses); return false; }
     HINTERNET req = WinHttpOpenRequest(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    {
+        std::lock_guard l(g_reqMu);
+        if (g_stop.load()) { if (req) WinHttpCloseHandle(req); req = nullptr; }
+        g_activeReq = req;
+    }
     bool ok = false;
     if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
         WinHttpReceiveResponse(req, nullptr)) {
@@ -79,7 +87,11 @@ bool HttpGet(const wchar_t* host, const std::wstring& path, std::string& body) {
             ok = !body.empty();
         }
     }
-    if (req) WinHttpCloseHandle(req);
+    {
+        std::lock_guard l(g_reqMu);
+        if (req && g_activeReq == req) WinHttpCloseHandle(req);   // otherwise Stop has closed it already
+        g_activeReq = nullptr;
+    }
     WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
     return ok;
@@ -129,12 +141,12 @@ const char* WmoDescription(int code) {
     return "cloudy";
 }
 
-void FetchOnce(const std::string& city) {
+bool FetchOnce(const std::string& city) {
     if (city.empty()) {
         std::lock_guard lk(g_mu);
         g_status = "Enter a city name to fetch live weather.";
         g_data.valid = false;
-        return;
+        return false;
     }
     bool needGeo = false;
     double lat = 0, lon = 0;
@@ -151,7 +163,7 @@ void FetchOnce(const std::string& city) {
         if (!HttpGet(L"geocoding-api.open-meteo.com", path, body)) {
             std::lock_guard lk(g_mu);
             g_status = "Could not reach Open-Meteo geocoding.";
-            return;
+            return false;
         }
         size_t resPos = body.find("\"results\"");
         if (resPos == std::string::npos || !JsonDouble(body, "latitude", resPos, lat) || !JsonDouble(body, "longitude", resPos, lon)) {
@@ -159,7 +171,7 @@ void FetchOnce(const std::string& city) {
             g_status = "City not found: " + city;
             g_geoValid = false;
             g_data.valid = false;
-            return;
+            return false;
         }
         if (!JsonString(body, "name", resPos, resolved)) resolved = city;
         std::lock_guard lk(g_mu);
@@ -174,14 +186,14 @@ void FetchOnce(const std::string& city) {
     if (!HttpGet(L"api.open-meteo.com", Widen(qbuf), fbody)) {
         std::lock_guard lk(g_mu);
         g_status = "Could not reach Open-Meteo forecast.";
-        return;
+        return false;
     }
     // Skip `"current_units":{...}` and search inside `"current":{...}`
     size_t curPos = fbody.find("\"current\":{");
     if (curPos == std::string::npos) {
         std::lock_guard lk(g_mu);
         g_status = "Unexpected Open-Meteo response.";
-        return;
+        return false;
     }
     double temp = 12, rain = 0, snow = 0, wmo = 0, cloud = 0, wind = 0, isDay = 1;
     JsonDouble(fbody, "temperature_2m", curPos, temp);
@@ -210,6 +222,7 @@ void FetchOnce(const std::string& city) {
     std::lock_guard lk(g_mu);
     g_data = std::move(d);
     g_status = sbuf;
+    return true;
 }
 
 void WorkerLoop() {
@@ -231,9 +244,14 @@ void WorkerLoop() {
         if (!enabled) { lastCity.clear(); nextFetch = 0; continue; }
         double now = NowSeconds();
         if (force || city != lastCity || now >= nextFetch) {
+            if (city != lastCity) g_failures = 0;
             lastCity = city;
-            nextFetch = now + kIntervalSec;
-            FetchOnce(city);
+            if (FetchOnce(city) || city.empty()) { g_failures = 0; nextFetch = now + kIntervalSec; }
+            else {
+                static const double backoff[] = {15, 30, 60, 300, 900};
+                nextFetch = now + backoff[std::min(g_failures, 4)];
+                g_failures++;
+            }
         }
     }
 }
@@ -248,6 +266,10 @@ void Start() {
 
 void Stop() {
     g_stop = true;
+    {
+        std::lock_guard l(g_reqMu);
+        if (g_activeReq) { WinHttpCloseHandle(g_activeReq); g_activeReq = nullptr; }
+    }
     g_cv.notify_all();
     if (g_thread.joinable()) g_thread.join();
 }

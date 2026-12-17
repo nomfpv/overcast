@@ -8,7 +8,9 @@
 // Faces: Heavy/Thin are one condensed family at two extreme weights (weight contrast), Light is a small
 // tracked grotesk for supporting words, Serif an italic for the soft moments.
 enum class Face { Cond, Black, Impact, Serif, Mono, Script, Type, Ui, Heavy, Thin, Light, Wide,
-                  SerifBlack, SerifItal, Slab, Tall, TallLight, MonoBold, MonoLight, GeoBlack, GeoLight, SansThin, SansBlack, CJK, CJKLight, Count };
+                  SerifBlack, SerifItal, Slab, Tall, TallLight, MonoBold, MonoLight, GeoBlack, GeoLight, SansThin, SansBlack, CJK, CJKLight,
+                  // the song's own fonts, set per song by the font matcher (TextFx::SetMatch)
+                  MHero, MChorus, MSupport, MThin, MSoft, Count };
 
 struct TextMetrics { float w = 1, h = 1; };   // at a 100 px font size; h is the .9 em line box
 
@@ -37,6 +39,12 @@ public:
     TextMetrics Measure(const std::wstring& text, Face f);
     const Glyphs& Get(const std::wstring& text, Face f);           // cached outline
     float SpaceWidth(Face f);
+    // put one of the catalog's fonts into a match slot (MHero..MSoft); its cached outlines are dropped
+    void SetMatch(Face slot, IDWriteFontCollection* coll, const wchar_t* family, DWRITE_FONT_WEIGHT w, DWRITE_FONT_STYLE st,
+                  DWRITE_FONT_STRETCH sx, IDWriteFont* font, bool upper, float tracking, float gapEm);
+    float MatchGap(Face f) const { return gap_[(int)f]; }   // word gap of a match slot, in em
+    uint32_t Generation() const { return gen_; }             // bumps whenever a slot changes (for metric caches)
+    bool IsMatch(Face f) const { return f >= Face::MHero && f < Face::Count; }
     bool Covers(Face f, const std::wstring& text);   // the face itself has glyphs for every letter (no fallback)
     ID2D1SolidColorBrush* Brush(float r, float g, float b, float a);
 
@@ -61,6 +69,9 @@ private:
     ComPtr<ID2D1SolidColorBrush> brush_;
     ComPtr<IDWriteTextFormat> formats_[(int)Face::Count];
     float tracking_[(int)Face::Count] = {};
+    bool upper_[(int)Face::Count] = {};
+    float gap_[(int)Face::Count] = {};
+    uint32_t gen_ = 0;
     ComPtr<IDWriteFont> fonts_[(int)Face::Count];
     struct Entry { Glyphs g; uint32_t used = 0; };
     struct CacheKey { Face f; std::wstring text; };

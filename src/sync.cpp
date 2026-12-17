@@ -72,6 +72,7 @@ struct Tracker {
     uint32_t lyKeyHash = 0;         // hash of lyrics source + scale so an upgrade doesn't reuse the old source's offset
     double savedTarget = 1e9;
     double prior = 0, appPrior = 0, appSpread = 0;
+    bool noAppPrior = false;   // after a manual re-sync: start from zero for the rest of this track
     int priorFrom = 0;
     double priorSpread = 0;              // 0 nothing known, 2 the app's usual delay, 3 this song before
     int appSlot = 0; bool appSlotSet = false;
@@ -247,8 +248,9 @@ void ResetEvidence() { S.on.clear(); S.haveCov = false; S.candN = 0; for (auto& 
 void LoadPriorForLyHash(uint32_t lyHash) {
     S.lyKeyHash = lyHash;
     S.locked = false; S.conf = 0; S.savedTarget = 1e9;
-    S.prior = S.appPrior; S.priorSpread = S.appSpread; S.priorFrom = S.appSpread > 0 || S.appPrior != 0 ? 2 : 0;
-    S.target = S.applied = (S.priorFrom == 2 && S.priorSpread < 0.1) ? S.appPrior : 0;
+    const double ap = S.noAppPrior ? 0 : S.appPrior, as = S.noAppPrior ? 0 : S.appSpread;
+    S.prior = ap; S.priorSpread = as; S.priorFrom = as > 0 || ap != 0 ? 2 : 0;
+    S.target = S.applied = (S.priorFrom == 2 && S.priorSpread < 0.1) ? ap : 0;
     if (!M.enabled || !lyHash) return;
     std::lock_guard<std::mutex> l(M.mu);
     auto song = M.m.find(SongKey(S.app, S.track, lyHash));
@@ -339,7 +341,7 @@ Est Search(double c, double R, double lo, double hi, bool usePrior = false) {
             double o = c - R + j * step * kGrid;
             float s = 0;
             for (int g = g0; g <= g1; g += step) {
-                int k = (int)((elo + g * kGrid + o) / kMaskStep);
+                int k = (int)std::floor((elo + g * kGrid + o) / kMaskStep);   // floor: shifts before 0 must not land in cell 0
                 if (k < 0 || k >= (int)S.mask.size() || !S.mask[k]) continue;
                 s += S.actG[g] * (S.mask[k] > 0 ? 1.0f : -S.maskNeg);
             }
@@ -446,7 +448,7 @@ void Evaluate(const NowPlaying& np, double now) {
                 if (S.locked) {
                     int ti = (int)std::lround((S.target + R) / kGrid);
                     float cur = ti >= 0 && ti < (int)S.sc.size() ? S.sc[ti] - e.mean : 0;
-                    take = e.score > cur * 1.3f && e.ratio >= wideRatio + 0.2f;
+                    take = e.score > cur + 0.3f * std::abs(cur) && e.ratio >= wideRatio + 0.2f;   // 30 % better, also when cur is below the mean
                 }
                 if (take) {
                     S.target = e.o;
@@ -494,7 +496,7 @@ void Update(const Lyrics& ly, uint32_t trackId, const NowPlaying& np, double now
         S.candN = 0; for (auto& h : S.hist) h = {}; S.nextEval = now;
     }
     // Never auto-sync or learn offsets on estimated (guessed plain-text) lyrics
-    if (S.estimated) { S.applied = S.target = 0; S.locked = false; S.conf = 0; S.lastNow = now; return; }
+    if (S.estimated) { S.take.clear(); analyzer::TakeVocalFrames(S.take); S.take.clear(); S.applied = S.target = 0; S.locked = false; S.conf = 0; S.lastNow = now; return; }
     double dt = std::clamp(now - S.lastNow, 0.0, 0.1);
     S.lastNow = now;
 
@@ -548,6 +550,12 @@ void Update(const Lyrics& ly, uint32_t trackId, const NowPlaying& np, double now
 double Offset() { return S.applied; }
 float Confidence() { return S.locked ? S.conf : 0; }
 
+void Shutdown() {
+    MemSave();
+    std::lock_guard<std::mutex> sl(M.saveMu);
+    if (M.saver.joinable()) M.saver.join();
+}
+
 void Resync() {
     if (!S.track) return;
     LOG("sync: re-sync asked for, forgetting %+.2f s for this song", S.applied);
@@ -557,7 +565,9 @@ void Resync() {
     }
     NowPlaying np;
     np.app = S.app;
-    ResetTrack(S.track, np);   // the song's own memory is gone, so this starts from the player's usual delay at most
+    ResetTrack(S.track, np);   // the song's own memory is gone
+    S.noAppPrior = true;       // and the player's usual delay is not trusted either: a re-sync starts from zero
+    S.appPrior = S.appSpread = 0; S.prior = S.target = S.applied = 0; S.priorFrom = 0;
     S.lySig = 0;               // rebuild the lyric events on the next Update
     MemSave();
 }

@@ -1,6 +1,7 @@
 #include "media.h"
 #include "common.h"
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <thread>
@@ -24,19 +25,30 @@ std::thread g_thread;
 uint32_t g_coverTrack = 0;   // track whose cover is being followed
 
 HANDLE g_evt = nullptr;   // auto-reset: set by GSMTC change events (WinRT threads) so Poll runs at once
+std::atomic<bool> g_propsDirty{true};   // title / artist / cover changed (MediaPropertiesChanged): read them again
+
+// A player that hangs (a stalled browser, an Electron app mid-reload) must never hang the poll thread or the exit:
+// every WinRT call waits at most `ms`, then is cancelled.
+template <typename Op> auto Await(Op op, int ms) -> decltype(op.GetResults()) {
+    if (op.wait_for(std::chrono::milliseconds(ms)) != winrt::Windows::Foundation::AsyncStatus::Completed) {
+        try { op.Cancel(); } catch (...) {}
+        return nullptr;
+    }
+    return op.GetResults();
+}
 
 // The handlers only SetEvent. Session tokens follow whichever session is current.
 struct Subs {
     GlobalSystemMediaTransportControlsSessionManager mgr{nullptr};
     GlobalSystemMediaTransportControlsSession sess{nullptr};
-    event_token tMgr{}, tTl{}, tPb{}, tMp{};
+    event_token tMgr{}, tSes{}, tTl{}, tPb{}, tMp{};
     void DropSession() {
         if (sess) try { sess.TimelinePropertiesChanged(tTl); sess.PlaybackInfoChanged(tPb); sess.MediaPropertiesChanged(tMp); } catch (...) {}
         sess = nullptr;
     }
     void Drop() {
         DropSession();
-        if (mgr) try { mgr.CurrentSessionChanged(tMgr); } catch (...) {}
+        if (mgr) try { mgr.CurrentSessionChanged(tMgr); mgr.SessionsChanged(tSes); } catch (...) {}
         mgr = nullptr;
     }
     void Follow(const GlobalSystemMediaTransportControlsSessionManager& m) {
@@ -44,15 +56,34 @@ struct Subs {
             Drop();
             mgr = m;
             tMgr = mgr.CurrentSessionChanged([](auto&&, auto&&) { SetEvent(g_evt); });
+            tSes = mgr.SessionsChanged([](auto&&, auto&&) { SetEvent(g_evt); });
         }
-        auto cur = mgr.GetCurrentSession();
+        // a new pick at most once a second (looking through all sessions is a round of cross-process calls), unless
+        // there is no session yet
+        static double pickedAt = 0;
+        const double t = NowSeconds();
+        if (sess && t - pickedAt < 1.0) return;
+        pickedAt = t;
+        auto cur = Pick(mgr);
         if (cur == sess) return;
         DropSession();
         sess = cur;
         if (!sess) return;
         tTl = sess.TimelinePropertiesChanged([](auto&&, auto&&) { SetEvent(g_evt); });
         tPb = sess.PlaybackInfoChanged([](auto&&, auto&&) { SetEvent(g_evt); });
-        tMp = sess.MediaPropertiesChanged([](auto&&, auto&&) { SetEvent(g_evt); });
+        tMp = sess.MediaPropertiesChanged([](auto&&, auto&&) { g_propsDirty = true; SetEvent(g_evt); });
+        g_propsDirty = true;
+    }
+    // Windows' "current" session can be a paused player while another one plays: then the playing one is meant
+    static GlobalSystemMediaTransportControlsSession Pick(const GlobalSystemMediaTransportControlsSessionManager& m) {
+        auto cur = m.GetCurrentSession();
+        auto playing = [](const GlobalSystemMediaTransportControlsSession& s) {
+            try { auto pi = s.GetPlaybackInfo(); return pi && pi.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing; }
+            catch (...) { return false; }
+        };
+        if (cur && playing(cur)) return cur;
+        try { for (auto const& s : m.GetSessions()) if (playing(s)) return s; } catch (...) {}
+        return cur;
     }
 };
 
@@ -62,8 +93,7 @@ uint32_t Hash(const std::wstring& s) {
     return h;
 }
 
-void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& clock) {
-    auto session = mgr.GetCurrentSession();
+void Poll(GlobalSystemMediaTransportControlsSession session, PlayerClock& clock) {
     static bool firstPoll = true;   // only a track already there when the app starts has an unknown position
     bool first = firstPoll;
     firstPoll = false;
@@ -72,16 +102,27 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
         std::lock_guard<std::mutex> l(g_mu);
         np = g_np;
     }
+    static GlobalSystemMediaTransportControlsSessionMediaProperties props{nullptr};
+    static GlobalSystemMediaTransportControlsSession propsOf{nullptr};
+    static double propsAt = 0;
     if (!session) {
-        np.valid = false;
-        np.playing = false;
+        // no player: forget the track, so the next one (even the same title) starts fresh
+        np = NowPlaying{};
+        clock.lastKey.clear();
+        props = nullptr; propsOf = nullptr;
         std::lock_guard<std::mutex> l(g_mu);
         g_np = np;
         return;
     }
-    auto props = session.TryGetMediaPropertiesAsync().get();
+    // the properties only when they changed (event), the player changed, or every 3 s as a safety net:
+    // not ten cross-process calls a second
+    if (!props || session != propsOf || g_propsDirty.exchange(false) || NowSeconds() - propsAt > 3.0) {
+        auto p = Await(session.TryGetMediaPropertiesAsync(), 1500);
+        if (p) { props = p; propsOf = session; propsAt = NowSeconds(); }
+    }
     auto info = session.GetPlaybackInfo();
     auto tl = session.GetTimelineProperties();
+    if (!props || !info || !tl) return;   // the player is mid-change: next poll
     np.title = props.Title().c_str();
     np.artist = props.Artist().c_str();
     if (np.artist.empty()) np.artist = props.AlbumArtist().c_str();
@@ -111,31 +152,36 @@ void Poll(GlobalSystemMediaTransportControlsSessionManager& mgr, PlayerClock& cl
     static bool sameAlbum = false, gotFreshCover = false;
     static double changedAt = -1, nextRead = 0;
     static uint32_t coverHash = 0;
+    static GlobalSystemMediaTransportControlsSessionMediaProperties coverProps{nullptr};
+    if (gotFreshCover && props != coverProps) nextRead = now;   // new properties: the cover may have been swapped in
+    coverProps = props;
     if (np.trackId != g_coverTrack) {
         g_coverTrack = np.trackId;
-        oldCover = np.art;
+        if (np.art) oldCover = np.art;   // a rapid skip before the new cover arrived keeps the last real cover to compare with
         sameAlbum = !np.album.empty() && np.album == oldAlbum;   // same album: the old cover is the right one, not stale
         oldAlbum = np.album;
-        np.art.reset();
         coverHash = 0;
         gotFreshCover = false;
-        np.artId = Hash(key) * 2654435761u;   // a new id: the display drops the old cover at once
+        if (!sameAlbum) {   // same album: the cover stays up (no blank flash); a different one replaces it when read
+            np.art.reset();
+            np.artId = Hash(key) * 2654435761u;   // a new id: the display drops the old cover at once
+        }
         changedAt = now;
         nextRead = now;
     }
     // after a fresh cover, keep a slow re-read (5 s): a player may swap the cover in later; only a changed hash reloads it
     if (now >= nextRead) {
-        nextRead = now + (gotFreshCover ? 5.0 : now - changedAt < 8 ? 0.4 : 10.0);
+        nextRead = now + (gotFreshCover ? 1e9 : now - changedAt < 8 ? 0.4 : 10.0);   // after a fresh cover: only when the player says the properties changed
         std::vector<uint8_t> bytes;
         try {
             if (auto thumb = props.Thumbnail()) {
-                auto stream = thumb.OpenReadAsync().get();
-                uint64_t rawSize = stream.Size();
+                auto stream = Await(thumb.OpenReadAsync(), 1500);
+                uint64_t rawSize = stream ? stream.Size() : 0;
                 if (rawSize > 0 && rawSize < 20ull * 1024 * 1024) {
                     uint32_t size = (uint32_t)rawSize;
                     Buffer buf(size);
-                    auto read = stream.ReadAsync(buf, size, InputStreamOptions::None).get();
-                    bytes.assign(read.data(), read.data() + read.Length());
+                    auto read = Await(stream.ReadAsync(buf, size, InputStreamOptions::None), 1500);
+                    if (read) bytes.assign(read.data(), read.data() + read.Length());
                 }
             }
         } catch (...) {}
@@ -207,7 +253,8 @@ void PlayerClock::Step(const ClockIn& in, NowPlaying& np) {
         lastKey = in.key;
         // players that publish the new track's position just before its title: that report is this track's
         bool fresh = newStamp || (stamp > 0 && age < 0.8 && in.pos < 0.5);
-        np.trackId = Hash(in.key);
+        np.trackId = Hash(in.key) | 1;   // never 0 (0 means no track)
+        intStreak = 0; lastRaw = -1;
         // the same length as the last track and not just reported: most likely still the last track's
         if (end > 1 && std::abs(end - prevDur) < 0.5 && now - durChangedAt > 2) { staleEnd = end; staleUntil = now + 3; np.duration = 0; }
         else np.duration = end > 1 ? end : 0;
@@ -258,6 +305,9 @@ void PlayerClock::Step(const ClockIn& in, NowPlaying& np) {
     // (rate 0; the next report or re-anchor restores it). Done here so Position() keeps its signature.
     if (np.playing && np.duration > 1 && np.Position(now) > np.duration + 2) {
         np.position = np.duration + 2; np.positionAt = now; np.rate = 0; clamped = true;
+    } else if (clamped && np.playing && np.duration > np.position + 0.5) {
+        // the duration grew (it arrived late, or the player corrected it): the clock runs again from where it stood
+        np.positionAt = now; np.rate = playerRate; clamped = false;
     }
 }
 
@@ -272,9 +322,11 @@ void Start() {
         PlayerClock clock;
         while (g_run) {
             try {
-                if (!mgr) mgr = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-                subs.Follow(mgr);
-                Poll(mgr, clock);
+                if (!mgr) mgr = Await(GlobalSystemMediaTransportControlsSessionManager::RequestAsync(), 3000);
+                if (mgr) {
+                    subs.Follow(mgr);
+                    Poll(subs.sess, clock);
+                }
             } catch (...) {
                 subs.Drop();
                 mgr = nullptr;   // the session service restarted; reconnect next time

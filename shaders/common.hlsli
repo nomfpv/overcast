@@ -22,6 +22,7 @@ cbuffer Glass : register(b2) {
     float gOpacity; float gShade; float gHaze; float gDropAlpha;
     float gGroundY; float gReflect; float gScoopHover; float gShowInCap;
     float gReflectK; float2 gParallax; float gHdrPeak;
+    float gHdrPeakAbs; float gHdrFullAbs; float gHdrOn; float gOled;   // panel peak / full-frame white (scRGB, 0 = unknown)
 };
 
 // How the weather and the lyric layer touch each other (mirrors FxCB in src/weather.h)
@@ -39,7 +40,28 @@ cbuffer Fx : register(b3) {
 cbuffer Win : register(b4) {
     uint gWinCount; float gWinShadow; float gWinDepth; float gFoggedLyrics;
     float4 gWin[32];          // left, top, right, bottom in px
+    float gSandwich; float3 gWinPad;
 };
+
+// 3D storm depth: the front window floats inside the storm. Far drops and flakes (depth > 0.5) pass behind it, near
+// ones in front; the change is feathered over 10 px inside the window's edge.
+float DepthSandwich(float2 px, float z) {
+    if (gSandwich <= 0.001 || gWinCount == 0) return 1;
+    float4 r = gWin[0];
+    float2 d2 = min(px - r.xy, r.zw - px);
+    float inside = smoothstep(0, 10 * gDpi, min(d2.x, d2.y));
+    return 1 - gSandwich * inside * smoothstep(0.32, 0.5, z);
+}
+
+// The stirred air in front of the monitor (FluidWind, 64 x 36 cells, px/s): read by the particle simulations.
+Texture2D<float2> gFluid : register(t12);
+float2 FluidVel(float2 px) {
+    float2 c = px / gScreen * float2(64, 36) - 0.5;
+    int2 i = (int2)floor(c); float2 f = c - i;
+    int2 a = clamp(i, int2(0, 0), int2(63, 35)), b = clamp(i + 1, int2(0, 0), int2(63, 35));
+    float2 v00 = gFluid.Load(int3(a.x, a.y, 0)), v10 = gFluid.Load(int3(b.x, a.y, 0)), v01 = gFluid.Load(int3(a.x, b.y, 0)), v11 = gFluid.Load(int3(b.x, b.y, 0));
+    return lerp(lerp(v00, v10, f.x), lerp(v01, v11, f.x), f.y);
+}
 
 struct Particle { float4 p; float4 v; };   // p: x, y, depth, age   v: vx, vy, state, seed
 struct Span { float x0; float x1; float y; uint slot; float originX; float3 pad; };
@@ -73,19 +95,28 @@ float ValueNoise2D(float2 p) {
     return lerp(lerp(a, b, u.x), lerp(c, d, u.x), u.y);
 }
 
-// Analytical 2D gradient of smooth value noise -> rotated 90 deg gives divergence-free 2D curl turbulence.
-float2 CurlNoise2D(float2 p) {
+// 2D gradient (Perlin) noise with a quintic fade and its analytic gradient: (value, d/dx, d/dy). Unlike the gradient of
+// value noise it does not vanish at the lattice points, so a flow built on it never stalls on a grid.
+float2 PerlinGrad(int2 c) {
+    float a = (Hash((uint)c.x * 73856093u ^ (uint)c.y * 19349663u) & 0xffff) * (6.2831853 / 65536.0);
+    return float2(cos(a), sin(a));
+}
+float3 PerlinD(float2 p) {
     int2 i = (int2)floor(p);
     float2 f = frac(p);
-    float2 u = f * f * (3 - 2 * f);
-    float2 du = 6 * f * (1 - f);
-    float a = (Hash((uint)i.x * 73856093u ^ (uint)i.y * 19349663u) & 0xffff) / 65535.0;
-    float b = (Hash((uint)(i.x + 1) * 73856093u ^ (uint)i.y * 19349663u) & 0xffff) / 65535.0;
-    float c = (Hash((uint)i.x * 73856093u ^ (uint)(i.y + 1) * 19349663u) & 0xffff) / 65535.0;
-    float d = (Hash((uint)(i.x + 1) * 73856093u ^ (uint)(i.y + 1) * 19349663u) & 0xffff) / 65535.0;
-    float dndx = du.x * ((b - a) + (a - b - c + d) * u.y);
-    float dndy = du.y * ((c - a) + (a - b - c + d) * u.x);
-    return float2(dndy, -dndx);
+    float2 u = f * f * f * (f * (f * 6 - 15) + 10);
+    float2 du = 30 * f * f * (f * (f - 2) + 1);
+    float2 ga = PerlinGrad(i), gb = PerlinGrad(i + int2(1, 0)), gc = PerlinGrad(i + int2(0, 1)), gd = PerlinGrad(i + int2(1, 1));
+    float va = dot(ga, f), vb = dot(gb, f - float2(1, 0)), vc = dot(gc, f - float2(0, 1)), vd = dot(gd, f - float2(1, 1));
+    float k = va - vb - vc + vd;
+    float n = va + u.x * (vb - va) + u.y * (vc - va) + u.x * u.y * k;
+    float2 d = ga + u.x * (gb - ga) + u.y * (gc - ga) + u.x * u.y * (ga - gb - gc + gd) + du * (u.yx * k + float2(vb, vc) - va);
+    return float3(n, d);
+}
+// Divergence-free 2D turbulence: the noise's gradient turned 90 degrees.
+float2 CurlNoise2D(float2 p) {
+    float3 n = PerlinD(p);
+    return float2(n.z, -n.y);
 }
 
 // Soft focus-window mask: 1 outside focused window, smooth fade to 0 inside (12 px feathered border).

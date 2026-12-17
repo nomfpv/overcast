@@ -8,6 +8,29 @@ static ID3D11Texture2D* g_lyricsBound = nullptr;   // the texture g_text current
 
 float g_captureSdrScale = 1.0f;
 
+PanelInfo QueryPanel(HMONITOR mon) {
+    PanelInfo pi;
+    if (!g_gpu.factory) return pi;
+    ComPtr<IDXGIAdapter1> ad;
+    for (UINT a = 0; g_gpu.factory->EnumAdapters1(a, &ad) != DXGI_ERROR_NOT_FOUND; a++, ad.Reset()) {
+        ComPtr<IDXGIOutput> out;
+        for (UINT i = 0; ad->EnumOutputs(i, &out) != DXGI_ERROR_NOT_FOUND; i++, out.Reset()) {
+            ComPtr<IDXGIOutput6> o6;
+            DXGI_OUTPUT_DESC1 d{};
+            if (FAILED(out.As(&o6)) || FAILED(o6->GetDesc1(&d)) || d.Monitor != mon) continue;
+            pi.peakNits = d.MaxLuminance; pi.fullNits = d.MaxFullFrameLuminance; pi.minNits = d.MinLuminance;
+            // a panel that reports nothing useful (0, or the 0.5/270/1499 placeholders some drivers send) stays unknown
+            if (pi.peakNits < 80 || pi.peakNits > 10000) pi.peakNits = 0;
+            if (pi.fullNits < 80 || pi.fullNits > 10000 || (pi.peakNits > 0 && pi.fullNits > pi.peakNits)) pi.fullNits = pi.peakNits;
+            pi.oled = d.MinLuminance > 0 && d.MinLuminance <= 0.005f;
+            // red primary further out than sRGB's x = 0.64 (P3 0.68, Rec.2020 0.708)
+            pi.wideGamut = d.RedPrimary[0] >= 0.665f;
+            return pi;
+        }
+    }
+    return pi;
+}
+
 float QueryPaperWhite(HMONITOR mon, bool* hdrActive) {
     if (hdrActive) *hdrActive = false;
     MONITORINFOEXW mi{};
@@ -49,8 +72,10 @@ float QueryPaperWhite(HMONITOR mon, bool* hdrActive) {
     return 1.0f;
 }
 
+bool g_overlayRebuild = false;   // an overlay saw its monitor's DPI or mode change (main rebuilds them)
 static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_DPICHANGED || m == WM_DISPLAYCHANGE) { g_overlayRebuild = true; return 0; }   // rebuild the overlays at the new size
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -59,6 +84,8 @@ static HWND FindWallpaperWorkerW() {
     if (!progman) return nullptr;
     DWORD_PTR res = 0;
     SendMessageTimeoutW(progman, 0x052C, 0xD, 1, SMTO_NORMAL, 500, &res);
+    // Windows 11 24H2 and later: the wallpaper's WorkerW is a child of Progman (before, a top-level window after it)
+    if (HWND child = FindWindowExW(progman, nullptr, L"WorkerW", nullptr)) return child;
     struct Ctx { HWND worker = nullptr; } c;
     EnumWindows([](HWND top, LPARAM lp) -> BOOL {
         if (FindWindowExW(top, nullptr, L"SHELLDLL_DefView", nullptr)) {
@@ -167,6 +194,9 @@ void Overlay::Render(WindowTracker& tracker, double dt, POINT cursor, bool pause
             LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_TOPMOST);
             if (worker) {
+                // a child window of the desktop: WS_CHILD instead of WS_POPUP, or SetParent leaves it half top-level
+                LONG_PTR st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, (st & ~WS_POPUP) | WS_CHILD);
                 SetParent(hwnd, worker);
                 POINT pt{rect.left, rect.top};
                 ScreenToClient(worker, &pt);
@@ -178,6 +208,8 @@ void Overlay::Render(WindowTracker& tracker, double dt, POINT cursor, bool pause
             LOG("overlay %d: wallpaper mode on (%s)", index, worker ? "WorkerW" : "bottom-z");
         } else {
             SetParent(hwnd, nullptr);
+            LONG_PTR st = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (st & ~WS_CHILD) | WS_POPUP);
             LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
             SetWindowPos(hwnd, HWND_TOPMOST, rect.left, rect.top, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
@@ -216,6 +248,12 @@ void Overlay::Render(WindowTracker& tracker, double dt, POINT cursor, bool pause
         // g_text is shared by all overlays: point it at our texture whenever it was last bound to another one
         if (lyricsTex && g_lyricsBound != lyricsTex.Get())
             g_lyricsBound = g_text.BindTarget(lyricsTex.Get()) ? lyricsTex.Get() : nullptr;
+        if (user.ly.area == 3) {
+            const RECT& f = tracker.foreground;
+            bool here = f.right > f.left && f.left < rect.right && f.right > rect.left && f.top < rect.bottom && f.bottom > rect.top && !tracker.foregroundFullscreen;
+            if (here) kinetic::SetAvoid((float)(f.left - rect.left), (float)(f.top - rect.top), (float)(f.right - rect.left), (float)(f.bottom - rect.top));
+            else kinetic::SetAvoid(0, 0, 0, 0);
+        }
         if (lyricsTex && kinetic::Frame(NowSeconds(), (float)dt, w, h, paperWhite, user.ly)) ly = lyricsSrv.Get();
     }
     weather.ProfMark(1);
@@ -238,33 +276,31 @@ void Overlay::Render(WindowTracker& tracker, double dt, POINT cursor, bool pause
             target.haze = Clamp01(target.haze * ms);
             target.groundFog = Clamp01(target.groundFog * ms);
             target.darkness = Clamp01(target.darkness * ms);
+            target.storm = Clamp01(target.storm * ms);
+            target.stormClouds = Clamp01(target.stormClouds * ms);
+            target.splashes = Clamp01(target.splashes * ms);
+            target.reflect = Clamp01(target.reflect * ms);
+            target.vignette = Clamp01(target.vignette * ms);
+            target.sun = Clamp01(target.sun * ms);
             if (!monEffInit_) { monEff_ = target; monEffInit_ = true; }
             else {
+                // every switch and non-eased field straight from the target (new settings included), the weather eased
+                Settings prev = monEff_;
+                monEff_ = target;
+                monEff_.KeepEasedFrom(prev);
                 monEff_.EaseWeather(target, (float)dt);
-                monEff_.windowsAreRoofs = target.windowsAreRoofs;
-                monEff_.keepFocusClear = target.keepFocusClear;
-                monEff_.cursorInteracts = target.cursorInteracts;
-                monEff_.breath = target.breath;
-                monEff_.dropQuality = target.dropQuality;
-                monEff_.windowShadows = target.windowShadows;
-                monEff_.windowDepth = target.windowDepth;
-                monEff_.thunderShake = target.thunderShake;
-                monEff_.lyricWeather = target.lyricWeather;
-                monEff_.lyricScrim = target.lyricScrim;
-                monEff_.dayNight = target.dayNight;
-                monEff_.sunAuto = target.sunAuto;
-                monEff_.sunSide = target.sunSide;
-                monEff_.snowmen = target.snowmen;
             }
             monOverride = &monEff_;
         } else {
             monEffInit_ = false;
         }
     }
+    weather.SetPanel(panel.peakNits, panel.fullNits, panel.oled);
     weather.Frame(out, &capture, tracker, paperWhite, dt, cursor, ly, user.ly.glow, user.lyricsBehindGlass && !front,
                   ly ? kinetic::LettersSrv() : nullptr, monOverride, hdrActive);
     lap(5);
     if (snapRtv) { weather.ProfEnd(); return; }
+    if (clipWanted) { clipWanted = false; CopyBackBuffer(clipSrv); }   // the snapshot hotkey: before the corner marker and Present
     if (shownInCapture_) {
         // every fourth frame: number it in the corner pixel and keep a copy, so the captures right after can take
         // it back out (the desktop behind the glass updates ~70 times a second, plenty, at a quarter of the cost).

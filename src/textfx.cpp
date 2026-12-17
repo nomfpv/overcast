@@ -1,5 +1,6 @@
 #include "textfx.h"
 #include "gpu.h"
+#include "fontmatch.h"
 #include <shlobj.h>
 #include <cwctype>
 
@@ -118,14 +119,21 @@ bool TextFx::Init() {
             LOG("private fonts: %d files", added);
         }
     }
+    // the fonts overcast ships (fonts\ next to the exe): the font matcher measures them, and the fixed faces use them
+    // too, so a PC without these fonts installed still gets the intended look
+    fontmatch::Init(dw_.Get());
+    IDWriteFontCollection* bundled = fontmatch::Collection();
     for (int i = 0; i < (int)Face::Count; i++) {
-        const FaceDef& d = kFaces[i];
+        // the match slots start as copies of the heavy face until the matcher fills them
+        const FaceDef& d = kFaces[i < (int)Face::MHero ? i : (int)Face::Heavy];
+        upper_[i] = d.upper;
         const wchar_t* fam = d.families[2];
         IDWriteFontCollection* coll = nullptr;
         for (auto f : d.families) {
             UINT32 idx; BOOL exists = FALSE;
             if (f && priv && SUCCEEDED(priv->FindFamilyName(f, &idx, &exists)) && exists) { fam = f; coll = priv.Get(); break; }
             if (f && SUCCEEDED(sys->FindFamilyName(f, &idx, &exists)) && exists) { fam = f; break; }
+            if (f && bundled && SUCCEEDED(bundled->FindFamilyName(f, &idx, &exists)) && exists) { fam = f; coll = bundled; break; }
         }
         if (SUCCEEDED(dw_->CreateTextFormat(fam, coll, d.weight, d.style, d.stretch, 100.0f, L"en-us", &formats_[i])) && formats_[i])
             formats_[i]->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
@@ -172,7 +180,7 @@ bool TextFx::BindTarget(ID3D11Texture2D* tex) {
 }
 
 std::wstring TextFx::Shape(const std::wstring& text, Face f) const {
-    if (!kFaces[(int)f].upper || text.empty()) return text;
+    if (!upper_[(int)f] || text.empty()) return text;
     // Two-pass LCMapStringEx so characters that expand on uppercase (e.g. German ß -> SS) are never truncated
     int n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr, 0);
     if (n <= 0) return text;
@@ -258,6 +266,18 @@ bool TextFx::Covers(Face f, const std::wstring& text) {
         if (FAILED(font->HasCharacter(cp, &has)) || !has) return false;
     }
     return true;
+}
+
+void TextFx::SetMatch(Face slot, IDWriteFontCollection* coll, const wchar_t* family, DWRITE_FONT_WEIGHT w, DWRITE_FONT_STYLE st,
+                      DWRITE_FONT_STRETCH sx, IDWriteFont* font, bool upper, float tracking, float gapEm) {
+    if (!IsMatch(slot) || !dw_) return;
+    int i = (int)slot;
+    ComPtr<IDWriteTextFormat> fmt;
+    if (FAILED(dw_->CreateTextFormat(family, coll, w, st, sx, 100.0f, L"en-us", &fmt)) || !fmt) return;
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    formats_[i] = fmt; fonts_[i] = font; upper_[i] = upper; tracking_[i] = tracking; gap_[i] = gapEm; space_[i] = 0;
+    for (auto it = cache_.begin(); it != cache_.end();) it = it->first.f == slot ? cache_.erase(it) : std::next(it);
+    gen_++;
 }
 
 float TextFx::SpaceWidth(Face f) {

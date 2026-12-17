@@ -1,4 +1,5 @@
 #include "common.hlsli"
+#include "sky.hlsli"
 #include "lyricfx.hlsli"
 
 RWStructuredBuffer<Particle> gSnowRW : register(u0);
@@ -115,6 +116,7 @@ void CS_Snow(uint id : SV_DispatchThreadID) {
         (lerp(112, 42, z) * fallMul * (0.84 + 0.32 * ((seed >> 16) & 255u) / 255.0) + flow.y * 44 * windResp + lift) * gDpi
     );
     target.y *= 1 + abs(gWind) * 0.52;
+    target += FluidVel(q.p.xy) * windResp * (0.4 + near);   // the stirred air (cursor, strikes, drops)
     // True aerodynamic drag: light powder responds rapidly to eddies, heavy wet clumps keep momentum
     float dragRate = cls == 0u ? 3.4 : (cls == 1u ? 2.1 : 1.25);
     q.v.xy = lerp(q.v.xy, target, 1 - exp(-gDt * dragRate));
@@ -278,7 +280,8 @@ void CS_Settle(uint3 t : SV_DispatchThreadID) {
     bool melting = (gSnow < 0.02 || gRain > 0.02 || gPileMax < 0.1 || roofOff);
     if (melting) {
         float patch = 0.55 + 0.90 * Noise1(col * 0.035 + slot * 11.7);
-        float baseRate = (slot == 0 ? 0.55 : 0.95) * (gSnow < 0.02 ? 1.0 : 0.25);
+        // the snow has stopped (another weather was chosen): the piles thaw within ~8 s, not a minute
+        float baseRate = gSnow < 0.02 ? (slot == 0 ? 6.0 : 8.0) : (slot == 0 ? 0.14 : 0.24);
         float rainMelt = gRain * (slot == 0 ? 4.8 : 6.4) * (0.65 + 0.7 * gSnowWet);
         float windMelt = abs(gWind) * 0.65 * (gSnow < 0.02 ? 1.0 : 0.0);
         float offRate = (gPileMax < 0.1 || roofOff) ? 14.0 : 0.0;
@@ -438,7 +441,7 @@ VOut VS_Flake(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     return o;
 }
 
-float4 PS_Flake(VOut i) : SV_Target {
+float4 FlakeBody(VOut i) {
     float r = length(i.uv);
     float z = i.info.x, bokeh = i.info.y, near = 1 - z;
     uint s = i.seed;
@@ -518,8 +521,12 @@ float4 PS_Flake(VOut i) : SV_Target {
     float glint = 1 + glintAmp * near * pow(saturate(0.5 + 0.5 * sin(gTime * (1.8 + ((s >> 14) & 15u) * 0.25) + ph)), 3);
     float a = soft * i.info.z * gOpacity * fcm;
     if (z > 0.08) a *= 1 - saturate(FxA(i.pos.xy));      // behind the letters
-    // Flakes scatter ambient desktop light + weather light + glowing lyrics
+    // Flakes scatter ambient desktop light + weather light + glowing lyrics + backlit sunbeams
     float3 c = gPaperWhite * tint * glint * air * 0.88 + deskEnv * (0.28 + 0.22 * near) * glint + wordLight * (1.6 + 0.8 * near) * glint;
+    if (gSun > 0.003) {
+        float sunLit = SampleSunPolar(i.pos.xy).penumbra;
+        c += lerp(gSunCol, float3(1.0, 0.98, 0.94), 0.35) * gPaperWhite * sunLit * gSun * (0.45 + 0.55 * near) * glint * 0.78;
+    }
     return float4(c * a, a);
 }
 
@@ -534,7 +541,7 @@ PileOut VS_Pile(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float2 corner = float2(vid & 1, vid >> 1);
     float top = sp.y - max(gPileMax, 24.0 * gDpi) * 1.55 - 8 * gDpi;
     // Extend below sp.y to hold the overhanging snow lip, soft contact drop-shadow, and window icicles!
-    float bot = sp.y + (sp.slot > 0 ? 34.0 * gDpi : 10.0 * gDpi);
+    float bot = sp.y + ((sp.slot > 0 && sp.slot < 56) ? 34.0 * gDpi : 10.0 * gDpi);   // icons have no icicles
     float2 px = float2(lerp(sp.x0, sp.x1, corner.x), lerp(top, bot, corner.y));
     o.pos = PxToNdc(px);
     o.span = iid;
@@ -561,7 +568,7 @@ float4 PS_Pile(PileOut i) : SV_Target {
     float x = i.pos.x, y = i.pos.y;
     float2 hs = SampleSmoothPile(sp, x);
     float h = hs.x;
-    if (h < 0.25) return 0;
+    if (h < 0.25) discard;   // no FP16 blend for the empty part of the quad
 
     float2 suv = i.pos.xy / gScreen;
     float fcm = lerp(0.15, 1.0, FocusClearMask(i.pos.xy));
@@ -617,7 +624,7 @@ float4 PS_Pile(PileOut i) : SV_Target {
     float top = sp.y - h;
     float d = y - top;
     float a = saturate(d + 0.5) * saturate(botY - y + 0.5) * fcm;
-    if (a <= 0.001) return 0;
+    if (a <= 0.001) discard;
 
     float dh = hs.y;
     float wet = saturate(gSnowWet);
@@ -690,3 +697,5 @@ float4 PS_Pile(PileOut i) : SV_Target {
     a *= thinFade;
     return float4(col * a, a);
 }
+
+float4 PS_Flake(VOut i) : SV_Target { return FlakeBody(i) * DepthSandwich(i.pos.xy, i.info.x); }

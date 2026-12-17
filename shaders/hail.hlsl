@@ -198,7 +198,7 @@ VOut VS_Hail(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     float v = lerp(-r - m, r + m, corner.x);
     o.local = float2(u, v);
     o.info = float4(0, z, len, r);
-    o.extra = float3(melt, sit ? 1 : 0, 0);
+    o.extra = float3(melt, sit ? 1 : 0, atan2(dir.y, dir.x));   // z: the path angle, to turn the stone's normal into screen space
     o.pos = PxToNdc(head + dir * u + side * v);
     return o;
 }
@@ -249,20 +249,31 @@ float4 PS_Hail(VOut i) : SV_Target {
     float2 l = i.local;
     float2 seg = float2(clamp(l.x, -len, 0), 0);
     float2 rel = l - seg;
-    float d = length(rel) - r;
+    // a lumpy stone, not a perfect disc: a few seed-dependent bumps around the outline
+    float ang = atan2(rel.y, rel.x);
+    float sd0 = (i.seed & 1023u) * 0.0061;
+    float lump = 1 + 0.07 * sin(ang * 3 + sd0 * 7) + 0.05 * sin(ang * 5 - sd0 * 11) + 0.03 * sin(ang * 9 + sd0 * 3);
+    float d = length(rel) - r * lump;
     float cover = saturate(0.5 - d);
     if (cover <= 0) discard;
-    float2 hl = rel / max(r, 0.5);
+    float2 hl = rel / max(r * lump, 0.5);
     float rr = saturate(dot(hl, hl));
-    float3 n = float3(hl, sqrt(1 - rr));
-    // the stone's own axes follow its direction; the light is in screen space, so turn the normal back
+    // the stone's own axes follow its path; the light is in screen space, so turn the normal back into it
+    float ca = cos(i.extra.z), sa = sin(i.extra.z);
+    float2 hs = float2(hl.x * ca - hl.y * sa, hl.x * sa + hl.y * ca);
+    float3 n = float3(hs, sqrt(1 - rr));
     float diff = saturate(dot(n, lightDir)) * 0.6 + 0.4;
     float3 refl = reflect(-lightDir, n);
     float spec = pow(saturate(refl.z), 28);
     float rim = pow(1 - n.z, 2.2);
     float3 ice = float3(0.80, 0.90, 1.0);
-    float3 c = amb * 0.45 * ice * (0.7 + 0.5 * diff) + pw * ice * 0.6 * diff;
-    c += gSunCol * pw * spec * 1.4 * (0.4 + gSun) + pw * float3(0.5, 0.7, 1.0) * rim * 0.18;
+    // an opaque milky rime core inside a clear glaze shell: the shell shows the background, its edge catches Fresnel
+    float core = 1 - smoothstep(0.45, 0.70, sqrt(rr));
+    float fres = 0.04 + 0.96 * pow(1 - n.z, 5);
+    float3 glaze = amb * ice * 0.75 + pw * float3(0.6, 0.75, 0.95) * fres * 0.5;
+    float3 rime = pw * float3(0.92, 0.95, 1.0) * (0.55 + 0.45 * diff);
+    float3 c = lerp(glaze, rime, core) * (0.85 + 0.25 * diff);
+    c += gSunCol * pw * spec * 1.4 * (0.4 + gSun) * max(1.0, gHdrPeak * 0.6) + pw * float3(0.5, 0.7, 1.0) * rim * 0.18;
     float edge = smoothstep(0.55, 1.0, sqrt(rr));
     c = lerp(c, c * 0.35 + pw * float3(0.05, 0.08, 0.13), edge * 0.5);
     c *= 1 + gFlash * 3.0 * gBoltTint;

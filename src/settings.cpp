@@ -60,6 +60,7 @@ constexpr FieldSpec kFields[] = {
     F("music.drops", &Settings::mwDrops), F("music.fog", &Settings::mwFog), F("music.sill", &Settings::mwSill), F("music.light", &Settings::mwLight),
     I("dropQuality", &Settings::dropQuality, 0, 1), I("ui.page", &Settings::uiPage, 0, 16), I("ui.adv", &Settings::uiAdv, 0, 1023), F("music.look", &Settings::mwLook), B("music.songWeather", &Settings::songWeather),
     F("windowShadows", &Settings::windowShadows), F("windowDepth", &Settings::windowDepth), F("thunderShake", &Settings::thunderShake),
+    W("leaves", &Settings::leaves, 0.4f), W("aurora", &Settings::aurora, 0.25f), F("ambilight", &Settings::ambilight), F("stormDepth", &Settings::stormDepth), F("fluidWind", &Settings::fluidWind),
     W("hail", &Settings::hail, 0.6f), W("hailSize", &Settings::hailSize, 2.0f), W("sun", &Settings::sun, 0.4f), W("sunHeight", &Settings::sunHeight, 0.5f),
     W("groundFog", &Settings::groundFog, 0.4f), W("fogClearing", &Settings::fogClearing, 1.0f),
     W("stormClouds", &Settings::stormClouds, 0.45f), F("parallax", &Settings::parallax),
@@ -74,7 +75,7 @@ constexpr LyFieldSpec kLyFields[] = {
     LA("ly.accentR", 0), LA("ly.accentG", 1), LA("ly.accentB", 2), LF("ly.offset", &LyricSettings::offset, -5.0f, 5.0f),
     LB("ly.showInfo", &LyricSettings::showInfo), LB("ly.idleClock", &LyricSettings::idleClock), LB("ly.autoSync", &LyricSettings::autoSync),
     LF("ly.glow", &LyricSettings::glow, 0.0f, 2.0f), LF("ly.hdrBoost", &LyricSettings::hdrBoost, 1.0f, 4.0f),
-    LF("ly.scale", &LyricSettings::scale, 0.4f, 2.5f), LI("ly.area", &LyricSettings::area, 0, 4), LB("ly.carry", &LyricSettings::carry), LB("ly.choreo", &LyricSettings::choreo), LB("ly.translation", &LyricSettings::translation),
+    LF("ly.scale", &LyricSettings::scale, 0.4f, 2.5f), LI("ly.area", &LyricSettings::area, 0, 4), LB("ly.carry", &LyricSettings::carry), LB("ly.choreo", &LyricSettings::choreo), LB("ly.translation", &LyricSettings::translation), LB("ly.fontMatch", &LyricSettings::fontMatch),
     LI("ly.monitor", &LyricSettings::monitor, 0, 16), LI("ly.look2", &LyricSettings::look, 0, 32), LF("ly.variety", &LyricSettings::variety),
     LB("ly.sfx", &LyricSettings::sfx), LF("ly.sfxVolume", &LyricSettings::sfxVolume, 0.0f, 2.0f), LI("ly.sfxLook", &LyricSettings::sfxLook, 0, 32),
     LF("ly.letterBlur", &LyricSettings::letterBlur), LF("ly.depth3d", &LyricSettings::depth3d), LF("ly.shatter", &LyricSettings::shatter), LB("ly.lightSpill", &LyricSettings::lightSpill),
@@ -95,10 +96,11 @@ const AfSpec kAfFields[] = {
     AF_B("af.hotkeys", s.af.hotkeys),
     AF_I("af.hk0", s.af.hotkey[0], 0, 0x7fffffff), AF_I("af.hk1", s.af.hotkey[1], 0, 0x7fffffff), AF_I("af.hk2", s.af.hotkey[2], 0, 0x7fffffff),
     AF_I("af.hk3", s.af.hotkey[3], 0, 0x7fffffff), AF_I("af.hk4", s.af.hotkey[4], 0, 0x7fffffff), AF_I("af.hk5", s.af.hotkey[5], 0, 0x7fffffff),
+    AF_I("af.hk6", s.af.hotkey[6], 0, 0x7fffffff), AF_I("af.hk7", s.af.hotkey[7], 0, 0x7fffffff),
     AF_I("af.batteryMode", s.af.batteryMode, 0, 2), AF_I("af.batteryFps", s.af.batteryFps, 15, 240), AF_B("af.batteryQuality", s.af.batteryQuality),
     AF_B("af.schedule", s.af.schedule),
     AF_I("af.st0", s.af.schedTime[0], 0, 1439), AF_I("af.st1", s.af.schedTime[1], 0, 1439), AF_I("af.st2", s.af.schedTime[2], 0, 1439), AF_I("af.st3", s.af.schedTime[3], 0, 1439),
-    AF_I("af.sp0", s.af.schedPreset[0], -1, 63), AF_I("af.sp1", s.af.schedPreset[1], -1, 63), AF_I("af.sp2", s.af.schedPreset[2], -1, 63), AF_I("af.sp3", s.af.schedPreset[3], -1, 63),
+    AF_I("af.sp0", s.af.schedPreset[0], -1, kPresetCount - 1), AF_I("af.sp1", s.af.schedPreset[1], -1, kPresetCount - 1), AF_I("af.sp2", s.af.schedPreset[2], -1, kPresetCount - 1), AF_I("af.sp3", s.af.schedPreset[3], -1, kPresetCount - 1),
     AF_I("af.focusRain", s.af.focusRain, 10, 100),
     AF_B("mon0.en", s.monEnabled[0]), AF_B("mon1.en", s.monEnabled[1]), AF_B("mon2.en", s.monEnabled[2]), AF_B("mon3.en", s.monEnabled[3]),
     AF_F("mon0.scale", s.monScale[0], 0.0f, 1.5f), AF_F("mon1.scale", s.monScale[1], 0.0f, 1.5f), AF_F("mon2.scale", s.monScale[2], 0.0f, 1.5f), AF_F("mon3.scale", s.monScale[3], 0.0f, 1.5f),
@@ -159,10 +161,13 @@ bool LoadIni(const std::wstring& path, Settings& s, bool weatherOnly) {
                 AppFeatures::AppRule r;
                 r.exe = raw.substr(0, p1);
                 for (char& ch : r.exe) ch = (char)tolower((unsigned char)ch);
+                bool dup = false;   // one rule per app: the first one wins, as it does when the rules are applied
+                for (const auto& q : s.af.appRules) if (q.exe == r.exe) dup = true;
+                if (dup) continue;
                 if (p2 != std::string::npos) r.action = std::clamp(atoi(raw.c_str() + p1 + 1), 0, 2);
                 if (p3 != std::string::npos) {
                     parseFloat(raw.c_str() + p2 + 1, r.clarity, 0.0f, 1.0f);
-                    r.preset = std::clamp(atoi(raw.c_str() + p3 + 1), 0, 63);
+                    r.preset = std::clamp(atoi(raw.c_str() + p3 + 1), 0, kPresetCount - 1);
                 }
                 s.af.appRules.push_back(std::move(r));
             }
@@ -243,9 +248,25 @@ bool Settings::Exists() { return GetFileAttributesW(Path().c_str()) != INVALID_F
 void Settings::Load() { LoadIni(Path(), *this, false); }
 void Settings::Save() const { SaveIni(Path(), *this, false); }
 
-void Settings::EaseWeather(const Settings& target, float dt) {
+// Takes the eased (smoothly crossfading) values from prev and keeps everything else as it is: a per-monitor copy that
+// is rebuilt from the user's settings each frame still crossfades, while every switch and new field follows at once.
+void Settings::KeepEasedFrom(const Settings& prev) {
     for (const auto& fd : kFields)
-        if (fd.f && fd.rate > 0) this->*(fd.f) = Approach(this->*(fd.f), target.*(fd.f), fd.rate, dt);
+        if (fd.f && fd.rate > 0) this->*(fd.f) = prev.*(fd.f);
+    clarity = prev.clarity;
+}
+
+void Settings::EaseWeather(const Settings& target, float dt) {
+    // Each value eases at its own rate but never slower than ~2 s per e-fold, and a linear step finishes the
+    // exponential tail: a change of weather is complete after 6-8 s instead of lingering faintly for half a minute.
+    for (const auto& fd : kFields)
+        if (fd.f && fd.rate > 0) {
+            float& v = this->*(fd.f);
+            const float t = target.*(fd.f);
+            v = Approach(v, t, std::max(fd.rate, 0.55f), dt);
+            const float step = 0.06f * (fd.hi - fd.lo) * dt;
+            v = std::abs(t - v) <= step ? t : v + (t > v ? step : -step);
+        }
     clarity = Approach(clarity, target.clarity, 4.0f, dt);
 }
 
@@ -350,8 +371,8 @@ void Settings::MusicPreset(int level) {
 
 const char* kPresetNames[] = {"Drizzle", "Study rain", "Rain on glass", "Downpour", "Thunderstorm",
                               "Window seat", "Foggy morning", "Snowfall", "Blizzard", "Lyrics only", "Hail", "After the storm", "Misty sunrise",
-                              "Midnight rain", "Neon drizzle", "Winter night"};
-const int kPresetCount = 16;
+                              "Midnight rain", "Neon drizzle", "Winter night", "Autumn storm", "Northern lights"};
+const int kPresetCount = 18;
 
 void Settings::ApplyPreset(int i) {
     Settings keep = *this;
@@ -359,7 +380,7 @@ void Settings::ApplyPreset(int i) {
     // keep behaviour, audio, lyrics and the viewability choice
     windowsAreRoofs = keep.windowsAreRoofs; iconSnow = keep.iconSnow; wallpaperMode = keep.wallpaperMode; keepFocusClear = keep.keepFocusClear;
     cursorInteracts = keep.cursorInteracts; cursorAttract = keep.cursorAttract; breath = keep.breath; pauseFullscreen = keep.pauseFullscreen; showInCapture = keep.showInCapture; snowmen = keep.snowmen; fpsCap = keep.fpsCap; halfResAtmo = keep.halfResAtmo;
-    parallax = keep.parallax; stormFronts = keep.stormFronts;
+    parallax = keep.parallax; stormFronts = keep.stormFronts; stormDepth = keep.stormDepth; fluidWind = keep.fluidWind; ambilight = keep.ambilight;
     ly = keep.ly; lyricsBehindGlass = keep.lyricsBehindGlass; clarity = keep.clarity; reflectStrength = keep.reflectStrength;
     lyricWeather = keep.lyricWeather; lyricScrim = keep.lyricScrim; musicWeather = keep.musicWeather;
     mwRain = keep.mwRain; mwWind = keep.mwWind; mwLightning = keep.mwLightning; mwSnow = keep.mwSnow;
@@ -377,13 +398,13 @@ void Settings::ApplyPreset(int i) {
     case 1: // Study rain: steady and calm
         rain = 0.3f; rainSpeed = 0.5f; glass = 0.5f; fog = 0.1f; storm = 0; wind = 0.1f; gusts = 0.2f; darkness = 0.1f; vignette = 0.25f; break;
     case 2: // Rain on glass: little in the air, a pane full of fat drops
-        reflect = 0.5f; rain = 0.15f; glass = 0.9f; dropSize = 0.65f; roundness = 0.3f; shading = 0.8f; fog = 0.22f; mist = 0.3f; storm = 0; wind = 0.05f;
+        reflect = 0.5f; rain = 0.15f; glass = 0.9f; dropSize = 0.65f; roundness = 0.3f; shading = 0.8f; fog = 0; mist = 0; storm = 0; wind = 0.05f;
         darkness = 0.12f; break;
     case 3: // Downpour
-        reflect = 0.7f; rain = 0.95f; rainSpeed = 0.8f; rainLength = 0.7f; splashes = 1; glass = 0.8f; fog = 0.2f; mist = 0.4f; haze = 0.18f; storm = 0.15f; stormClouds = 0.55f;
+        reflect = 0.7f; rain = 0.95f; rainSpeed = 0.8f; rainLength = 0.7f; splashes = 1; glass = 0.8f; fog = 0; mist = 0; haze = 0.18f; storm = 0.15f; stormClouds = 0;
         wind = 0.35f; gusts = 0.7f; darkness = 0.3f; vignette = 0.45f; break;
     case 4: // Thunderstorm
-        reflect = 0.75f; rain = 0.85f; rainSpeed = 0.85f; rainLength = 0.75f; glass = 0.7f; fog = 0.15f; mist = 0.35f; haze = 0.12f; storm = 0.85f; stormClouds = 0.9f; lightning = 1;
+        reflect = 0.75f; rain = 0.85f; rainSpeed = 0.85f; rainLength = 0.75f; glass = 0.7f; fog = 0; mist = 0; haze = 0.12f; storm = 0.85f; stormClouds = 0.9f; lightning = 1;
         wind = 0.45f; gusts = 0.9f; darkness = 0.42f; vignette = 0.55f; break;
     case 5: // Window seat: the world goes soft behind a wet pane
         reflect = 0.6f; rain = 0.3f; rainSpeed = 0.5f; glass = 0.9f; dropSize = 0.7f; roundness = 0.35f; shading = 0.85f; specular = 0.65f; fog = 0.3f; mist = 0.35f;
@@ -395,15 +416,15 @@ void Settings::ApplyPreset(int i) {
         reflect = 0; rain = 0; glass = 0.08f; fog = 0.2f; mist = 0.1f; haze = 0.15f; storm = 0; snow = 0.55f; snowSize = 0.5f; wind = 0.12f; gusts = 0.35f;
         darkness = 0.12f; vignette = 0.3f; break;
     case 8: // Blizzard
-        reflect = 0; rain = 0; glass = 0; fog = 0.35f; mist = 0.1f; haze = 0.4f; storm = 0; stormClouds = 0.45f; snow = 1.0f; snowSize = 0.4f; snowPile = 0.9f; wind = 0.85f; gusts = 1.0f;
+        reflect = 0; rain = 0; glass = 0; fog = 0.35f; mist = 0.1f; haze = 0.4f; storm = 0; stormClouds = 0; snow = 1.0f; snowSize = 0.4f; snowPile = 0.9f; wind = 0.85f; gusts = 1.0f;
         darkness = 0.25f; vignette = 0.5f; break;
     case 9: // Lyrics only: no weather at all, the words move over a clear desktop
         rain = 0; splashes = 0; glass = 0; mist = 0; fog = 0; dirt = 0; focus = 0; haze = 0; storm = 0; snow = 0; snowPile = 0;
         wind = 0; gusts = 0; darkness = 0; vignette = 0; reflect = 0;
         ly.enabled = true; break;
     case 10: // Hail: pellets bouncing off the window tops over a hard rain
-        reflect = 0.5f; rain = 0.35f; rainSpeed = 0.7f; rainLength = 0.5f; hail = 0.7f; hailSize = 0.55f; glass = 0.35f; dropSize = 0.35f; mist = 0.25f;
-        haze = 0.08f; storm = 0.3f; stormClouds = 0.75f; wind = 0.3f; gusts = 0.7f; darkness = 0.32f; vignette = 0.45f; break;
+        reflect = 0.5f; rain = 0.35f; rainSpeed = 0.7f; rainLength = 0.5f; hail = 0.7f; hailSize = 0.55f; glass = 0.35f; dropSize = 0.35f; mist = 0;
+        haze = 0.08f; storm = 0.3f; stormClouds = 0; wind = 0.3f; gusts = 0.7f; darkness = 0.32f; vignette = 0.45f; break;
     case 11: // After the storm: the sun breaks through, a rainbow, light on the drops that are left
         reflect = 0.65f; rain = 0; glass = 0.55f; dropSize = 0.6f; roundness = 0.35f; shading = 0.8f; specular = 0.9f; dirt = 0.15f; fog = 0; mist = 0.05f;
         haze = 0.12f; storm = 0; wind = 0.08f; gusts = 0.2f; darkness = 0.03f; vignette = 0.2f; sun = 0.85f; sunHeight = 0.45f; break;
@@ -412,14 +433,20 @@ void Settings::ApplyPreset(int i) {
         darkness = 0.04f; vignette = 0.2f; groundFog = 0.85f; fogClearing = 0.5f; sun = 0.7f; sunHeight = 0.1f; break;
     case 13: // Midnight rain: deep nocturnal gloom, steady rain, glossy dark reflections, moody cloud deck
         reflect = 0.85f; rain = 0.58f; rainSpeed = 0.62f; rainLength = 0.6f; splashes = 0.8f; glass = 0.72f; dropSize = 0.58f;
-        roundness = 0.32f; shading = 0.85f; specular = 0.72f; fog = 0.18f; mist = 0.28f; haze = 0.16f; storm = 0.18f; stormClouds = 0.75f;
+        roundness = 0.32f; shading = 0.85f; specular = 0.72f; fog = 0; mist = 0; haze = 0.16f; storm = 0.18f; stormClouds = 0;
         wind = 0.18f; gusts = 0.45f; darkness = 0.58f; vignette = 0.68f; break;
     case 14: // Neon drizzle: wet glass that mirrors screen colours, light drifting drizzle, punchy glints
         reflect = 0.95f; rain = 0.22f; rainSpeed = 0.45f; rainLength = 0.42f; splashes = 0.5f; glass = 0.85f; dropSize = 0.68f;
-        roundness = 0.42f; shading = 0.9f; specular = 0.95f; dispersion = 0.85f; fog = 0.14f; mist = 0.22f; haze = 0.2f; focus = 0.18f;
+        roundness = 0.42f; shading = 0.9f; specular = 0.95f; dispersion = 0.85f; fog = 0; mist = 0; haze = 0.2f; focus = 0.18f;
         storm = 0.0f; wind = 0.06f; gusts = 0.15f; darkness = 0.48f; vignette = 0.58f; break;
     case 15: // Winter night: quiet dark snowfall, soft frost-forming condensation, deep cold sky
-        reflect = 0; rain = 0; glass = 0.05f; fog = 0.28f; mist = 0.12f; haze = 0.22f; storm = 0; stormClouds = 0.35f;
+        reflect = 0; rain = 0; glass = 0.05f; fog = 0.28f; mist = 0.12f; haze = 0.22f; storm = 0; stormClouds = 0;
         snow = 0.62f; snowSize = 0.55f; snowPile = 0.75f; bokeh = 0.8f; wind = 0.10f; gusts = 0.25f; darkness = 0.52f; vignette = 0.65f; break;
+    case 16: // Autumn storm: leaves torn off the trees and driven across the screen by gusty wind, showers, distant thunder
+        reflect = 0.5f; rain = 0.4f; rainSpeed = 0.7f; rainLength = 0.6f; glass = 0.55f; fog = 0; mist = 0; haze = 0.15f;
+        storm = 0.3f; stormClouds = 0; leaves = 0.85f; wind = 0.65f; gusts = 0.95f; darkness = 0.3f; vignette = 0.45f; break;
+    case 17: // Northern lights: a clear cold night, the aurora folding across the sky, a few slow flakes
+        reflect = 0; rain = 0; glass = 0.1f; fog = 0.1f; mist = 0.05f; haze = 0.1f; storm = 0; stormClouds = 0;
+        aurora = 1.0f; snow = 0.15f; snowSize = 0.45f; snowPile = 0.4f; bokeh = 0.6f; wind = 0.05f; gusts = 0.1f; darkness = 0.55f; vignette = 0.55f; break;
     }
 }

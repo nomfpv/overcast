@@ -1,6 +1,7 @@
 #include "common.hlsli"
 #include "lyricfx.hlsli"
 #include "ice.hlsli"
+#include "sky.hlsli"
 
 // The glass between you and the desktop. Each pixel is traced through the pane and the water on it.
 Texture2D<float4> gDesk : register(t0);    // desktop behind the overlay, linear scRGB, mipmapped
@@ -9,6 +10,8 @@ Texture2D<float4> gFogState : register(t2);// outer clear, wet film, ridge, inne
 Texture2D<float4> gLyrics : register(t3);  // lyrics layer (premultiplied)
 Texture2D<float4> gBloom : register(t4);   // blurred lyrics, quarter resolution
 Texture2D<float4> gShaft : register(t5);   // light shafts of the words, quarter resolution (lyricfx.hlsl)
+Texture2D<float4> gFrostA : register(t13); // baked frost (PS_FrostBake, half res): fern, haze, refraction offset
+Texture2D<float4> gFrostB : register(t14); // baked frost: crystal facet
 Texture2D<float4> gBoltTex : register(t6); // this frame's lightning bolt, quarter resolution, so water can reflect it
 SamplerState gLinear : register(s0);
 SamplerState gPoint : register(s1);
@@ -182,6 +185,45 @@ float FrostPlume(float2 p, float2 root, float ang, float L, float gr, float seed
     return saturate(max(max(spine * 0.92, branch * 0.88), max(fineNeedles, featherVeil))) * tipFade;
 }
 
+// Hexagonal ice grains: every grain has a nucleus and its own crystal axis, and grows a six-armed stellar dendrite
+// (arms every 60 degrees, side branches leaving them at 60 degrees, as real ice does). A pixel belongs to its nearest
+// nucleus only, so neighbouring grains meet at sharp boundaries instead of blending. Returns (needles, grain angle,
+// sector angle, boundary closeness).
+float4 HexGrains(float2 px, float grow) {
+    float S = 92 * gDpi;
+    float2 p = px / S, n = floor(p), f = frac(p);
+    float d1 = 9, d2 = 9; float2 best = 0, bestCell = 0;
+    [unroll] for (int j = -1; j <= 1; j++)
+    [unroll] for (int i = -1; i <= 1; i++) {
+        float2 g = float2(i, j), o = Hash2(n + g + 71.0);
+        float2 r = g + 0.1 + 0.8 * o - f;
+        float d = dot(r, r);
+        if (d < d1) { d2 = d1; d1 = d; best = r; bestCell = n + g; }
+        else if (d < d2) d2 = d;
+    }
+    float2 h = Hash2(bestCell + 13.7);
+    float grain = h.x * 1.0472;                           // axis within one sixth turn (the rest repeats)
+    float2 dv = -best * S;                                // from the nucleus to this pixel, in px
+    float r = length(dv);
+    float th = atan2(dv.y, dv.x);
+    float a = th - grain; a -= 1.0472 * round(a / 1.0472);   // fold into the nearest arm's sector
+    float along = r * cos(a), perp = r * abs(sin(a));
+    float R = S * (0.35 + 0.5 * h.y) * grow;              // how far this grain has grown
+    float wA = (1.6 - 0.9 * saturate(along / max(R, 1))) * gDpi;
+    float arm = smoothstep(wA + 1.1 * gDpi, 0.2 * gDpi, perp) * smoothstep(R, R * 0.8, along);
+    // side branches at 60 degrees from the arm, shorter toward the tip, spaced by grain
+    float P = (7.0 + 5.0 * h.y) * gDpi;
+    float t = (along - perp * 0.57735) / P;
+    float dl = abs(frac(t) - 0.5) * P * 0.866;
+    float u0 = (floor(t) + 0.5) * P;
+    float brLen = max(R - u0, 0) * 0.42;
+    float br = smoothstep(0.95 * gDpi, 0.15 * gDpi, dl) * smoothstep(brLen, brLen * 0.7, perp * 1.1547) * step(2 * gDpi, u0)
+             * (0.55 + 0.45 * frac(sin(floor(t) * 91.7 + h.x * 311.0) * 4375.5));
+    float plate = smoothstep(R * 0.22, R * 0.05, r) * 0.55;   // the small hexagonal plate at the centre
+    float edge = smoothstep(0.09, 0.0, sqrt(d2) - sqrt(d1));
+    return float4(saturate(max(max(arm * 0.9, br * 0.7), plate)), grain, a, edge);
+}
+
 struct FrostLook { float fern; float haze; float2 off; float edgeD; float facet; };
 FrostLook FrostShade(float2 px, float2 pp, float aspect) {
     FrostLook o = (FrostLook)0;
@@ -240,13 +282,28 @@ FrostLook FrostShade(float2 px, float2 pp, float aspect) {
         }
     }
 
-    // 3) Voronoi crystalline ice micro-facets inside the frosted region (gives real crystalline texture & refraction)
+    // 3) hexagonal grains in the frosted band: they grow where the rime is, first near the cold edges
+    float hexW = saturate(o.haze * 1.7) * smoothstep(0.0, 0.35, prog);
+    float4 hx = 0;
+    if (hexW > 0.01) {
+        hx = HexGrains(px, saturate(prog * 1.3) * (0.4 + 0.6 * saturate(o.haze * 1.5)));
+        f = max(f, hx.x * hexW * 0.85);
+        o.haze *= 1 - 0.14 * hx.w * hexW;   // a faint clear seam where two grains meet
+    }
+
+    // 4) Voronoi crystalline ice micro-facets inside the frosted region (gives real crystalline texture & refraction)
     float frostPresence = saturate(max(o.haze, f));
     if (frostPresence > 0.01) {
         float3 fc = IceFacets(px / (10.5 * gDpi) + float2(fbm, fineIce) * 1.2);
         float ridge = smoothstep(0.24, 0.02, fc.z);
         o.off = fc.xy * (0.0045 * frostPresence + 0.0035 * f);
         o.facet = saturate(ridge * 0.65 + (1 - fc.z) * 0.35);
+        // anisotropic glint: each grain's facets catch the light along its own crystal axis (six-fold)
+        if (hexW > 0.01) {
+            float2 dir = float2(cos(hx.y), sin(hx.y));
+            o.facet = saturate(o.facet * (0.7 + 0.45 * hexW * pow(saturate(cos(6 * (hx.z + hx.y))), 4)));
+            o.off += dir * 0.002 * hexW * hx.x;
+        }
         // Subtly break up the dendritic stems with the crystal grain so nothing looks smooth/plastic
         f = saturate(f * (0.78 + 0.42 * ridge + 0.22 * fineIce));
     }
@@ -260,6 +317,19 @@ float3 RoomEnv(float3 R) {
     float3 wall = gPaperWhite * lerp(float3(0.008, 0.0075, 0.007), float3(0.024, 0.023, 0.021), smoothstep(-0.6, 0.8, up));
     float lamp = pow(saturate(dot(normalize(R), normalize(float3(-0.35, -0.55, -0.76)))), 12.0);
     return wall * (1 + 5 * gFlash) + gPaperWhite * float3(1.0, 0.93, 0.82) * lamp * 0.07;
+}
+
+// The frost pattern only changes as it grows (gIceReach), so it is baked here at half resolution when that moves
+// and PS_Composite reads it back instead of running ~50 noise taps a pixel every frame.
+struct FrostOut { float4 a : SV_Target0; float4 b : SV_Target1; };
+FrostOut PS_FrostBake(VOut i) {
+    float2 px = i.uv * gScreen;
+    float aspect = gScreen.x / gScreen.y;
+    FrostLook fl = FrostShade(px, px / gScreen.y, aspect);
+    FrostOut o;
+    o.a = float4(fl.fern, fl.haze, fl.off);
+    o.b = float4(fl.facet, 0, 0, 0);
+    return o;
 }
 
 float4 PS_Composite(VOut i) : SV_Target {
@@ -276,7 +346,7 @@ float4 PS_Composite(VOut i) : SV_Target {
     float flashK = gFlash;   // lightning that reaches this pixel
     if (gWinCount > 0 && gFlash > 0.001) {
         if (gWinShadow > 0.001) {
-            float2 Lw = gBoltOn > 0.5 ? gBoltPos : float2(gScreen.x * 0.5, -gScreen.y * 1.2);
+            float2 Lw = gBoltOn > 0.1 ? gBoltPos : float2(gScreen.x * 0.5, -gScreen.y * 1.2);
             flashK *= 1 - 0.9 * gWinShadow * WindowShadow(i.pos.xy, wl, Lw);
         }
         flashK *= lerp(1, lerp(1, 0.55, wdep), gWinDepth);
@@ -343,7 +413,7 @@ float4 PS_Composite(VOut i) : SV_Target {
     float cbRaw = pow(max(F, 1e-8), 1.0 / 3.0);
     float cbF = max(cbRaw, T13);
     float rLoc = max(fld.a, 0) / max(F, 1e-4);                 // local drop radius in px
-    float rho2 = min((1 - cbF) * invEdge, 1);
+    float rho2 = clamp((1 - cbF) * invEdge, 0, 1);   // overlapping drops push F past 1: never below 0 (NaN in the lens)
     float th = clamp(gContact, 0.05, 1.53);
     float sTh = sin(th);
     float Rs = 1 / sTh;
@@ -440,7 +510,7 @@ float4 PS_Composite(VOut i) : SV_Target {
             float2 hit = float2(i.pos.x + Rr.x / max(Rr.z, 0.2) * (60 + rise) * 1.2, yFar - rise * (1 + (Rr.y - (-Ve.y)) * 2.2));
             float2 huv = saturate(hit / gScreen);
             float rk = saturate(gReflectK * 0.5);   // stronger reflection = a sharper mirror
-            float rough = (1.2 + 2.2 * (1 - t) + 2.5 * saturate(length(sslope))) * lerp(1.0, 0.45, rk);
+            float rough = (0.6 + 1.4 * (1 - t) + 1.8 * saturate(length(sslope))) * lerp(1.0, 0.4, rk);   // a crisp mirror
             float3 mirror = Desk(huv, rough) * float3(0.93, 0.96, 1.0) * (1 + gFlash * 1.4);
             mirror += gBoltTex.SampleLevel(gLinear, huv, 0).rgb * 2.5;
             if (gLyricsMode > 1.5) {
@@ -456,12 +526,12 @@ float4 PS_Composite(VOut i) : SV_Target {
             }
             streak += gBoltTex.SampleLevel(gLinear, float2(huv.x, saturate(huv.y - 3 * spread)), 1).rgb * 1.5;
             mirror += streak * 0.32 * gReflectK * (0.6 + 0.8 * t) * (1 + gFlash);
-            mirror = lerp(mirror, hazeCol, hz * 0.6);
-            float3 wetStone = bok * lerp(0.48, 1.0, t * t);
+            float3 wetStone = bok * lerp(0.35, 0.8, t * t);   // dark wet water, no grey haze wash
             float3 sky = pw * float3(0.10, 0.11, 0.13) * lerp(gLookTint, gBoltTint, saturate(gFlash)) * (1 + gFlash * 5);
-            float3 sill = lerp(wetStone, mirror * (1.1 + 0.25 * (gReflectK - 1)), saturate(fres * 2.6 + 0.38 + 0.2 * (gReflectK - 1))) + sky * crest * 0.35;
+            float3 sill = lerp(wetStone, mirror * (1.2 + 0.25 * (gReflectK - 1)), saturate(fres * 2.6 + 0.5 + 0.2 * (gReflectK - 1))) + sky * crest * 0.35 * gFlash;   // the grey crest sheen only in lightning
             sillK = saturate(gReflect * min(gReflectK, 2.2) * smoothstep(0.0, 0.06, t) * smoothstep(1.0, 0.58, t) * 1.12);
             bok = lerp(bok, sill, sillK);
+
         }
     }
 
@@ -506,7 +576,7 @@ float4 PS_Composite(VOut i) : SV_Target {
 
         float big = smoothstep(6 * gDpi, 24 * gDpi, rPx);
         float band = (1 - tir) * (1 - smoothstep(0.05, 0.45, cosO));
-        float disp = 0.006 * gDispersion * 4 * big * (1 - band);
+        float disp = 0.006 * gDispersion * 2 * big * (1 - band);   // halved: strong fringes read as pink/blue paint, not water
         float2 vuv = float2(bgUV.x, saturate(bgUV.y));
         float3 img;
         if (disp > 1e-4) {
@@ -526,7 +596,7 @@ float4 PS_Composite(VOut i) : SV_Target {
             img += max(fine - max(img, 0.35 * pw), 0) * fineW;
         }
         // a big drop is a lens: the desktop seen through its middle is small and upside down
-        float lensBig = smoothstep(8 * gDpi, 18 * gDpi, rPx) * (1 - tir) * saturate(gRefraction * 1.5);
+        float lensBig = smoothstep(5 * gDpi, 14 * gDpi, rPx) * (1 - tir) * saturate(gRefraction * 1.5);
         if (lensBig > 0.001 && cap) {
             float rhoN = sqrt(rho2);
             float2 outward = -slope / max(length(slope), 1e-4);
@@ -535,6 +605,14 @@ float4 PS_Composite(VOut i) : SV_Target {
             float2 invUV = saturate(uv - relPx * (1 + Mg) / gScreen);
             float3 invImg = gDesk.SampleLevel(gLinear, invUV, lodD + 1.2).rgb;
             img = lerp(img, invImg, lensBig * 0.85 * (1 - smoothstep(0.5, 0.82, rhoN)));
+            if (gLyricsMode > 1.5) {   // the words behind the glass show in the lens too: small, upside down, glowing
+                float3 lyrInv = gLyrics.SampleLevel(gLinear, invUV, 0.5).rgb + gFxMask.SampleLevel(gFxLin, invUV, 1).rgb * 0.8 * gFx;
+                img += lyrInv * lensBig * 1.4 * (1 - smoothstep(0.55, 0.85, rhoN));
+            }
+        }
+        if (gLyricsMode > 1.5 && cap) {   // every drop bends the lyrics it sits on, not only the desktop
+            float3 lyrR = gLyrics.SampleLevel(gLinear, saturate(bgUV), lodD * 0.5).rgb;
+            img += lyrR * 0.9 * smoothstep(2 * gDpi, 6 * gDpi, rPx);
         }
         if (upW > 0.001) img = lerp(img, above, upW);
         if (dnW > 0.001) img = lerp(img, below, dnW);
@@ -583,15 +661,33 @@ float4 PS_Composite(VOut i) : SV_Target {
         float3 refl = lerp(traced, lerp(room * 2, room * 0.7 + fogScat * 0.03, trapped), rimK);
         // the drop surface mirrors the room, and bright screen content (lyrics, lamps) glints in big drops
         float3 screenRefl = 0;
-        if (gReflectK > 0.01 && Fx > 0.02 && cap) {
+        const float kR = gReflectK;
+        if (kR > 0.01 && Fx > 0.005 && cap) {
+            // the whole screen mirrors in the drop (not only its brightest parts), sharper the stronger the setting
             float2 ruv = saturate(uv + Rw.xy * 0.35 * float2(1 / aspect, 1));
-            float lodR = 2.5 + (1 - smoothstep(4 * gDpi, 14 * gDpi, rPx)) * 2.0;
+            float lodR = lerp(3.0, 1.0, saturate(kR / 3)) + (1 - smoothstep(4 * gDpi, 14 * gDpi, rPx)) * 1.5;
             float3 sr = Desk(ruv, lodR);
-            screenRefl = max(sr - pw * 0.35, 0) * 0.9;
-            if (gLyricsMode > 1.5) screenRefl += gLyrics.SampleLevel(gLinear, ruv, 0).rgb * 0.6;
+            screenRefl = sr * 0.45 + max(sr - pw * 0.3, 0) * 1.4;
+            if (gLyricsMode > 1.5) screenRefl += gLyrics.SampleLevel(gLinear, ruv, 0).rgb * 0.9;
             screenRefl *= smoothstep(2 * gDpi, 7 * gDpi, rPx);
         }
-        float3 dc = trans + Fx * refl * (1 + 0.6 * (gReflectK - 1)) + Fx * Fx * screenRefl * gReflectK;
+        // how much of the drop is mirror: Fresnel, pushed up by the setting (at the top, the rim is nearly all mirror)
+        float mirrorW = saturate(Fx * (0.6 + 1.6 * kR) + smoothstep(0.55, 0.95, sqrt(rho2)) * 0.12 * kR);
+        float3 dc = trans * (1 - 0.45 * mirrorW * saturate(kR - 1)) + Fx * refl * (1 + 0.6 * (kR - 1)) + mirrorW * screenRefl * (0.35 + 0.3 * kR);
+
+        // the drop as a lens for the light behind and above it: a bright window line along the upper rim and,
+        // opposite, a crescent of focused light low inside the drop (the brightest thing on a real wet pane)
+        if (kR > 0.01 && cap) {
+            float2 o2 = -slope / max(length(slope), 1e-4);          // outward from the drop centre (y down)
+            float rN = sqrt(rho2);
+            float sizeK = smoothstep(4 * gDpi, 12 * gDpi, rPx);
+            float upRim = smoothstep(0.62, 0.9, rN) * smoothstep(1.0, 0.92, rN) * pow(saturate(-o2.y * 0.85 + 0.15 - o2.x * 0.25), 2);
+            float3 skyL = Desk(saturate(uv - float2(0, 0.12)), 5) * 0.6 + pw * float3(0.10, 0.115, 0.14);
+            dc += skyL * upRim * 0.8 * kR * sizeK;
+            float caus = smoothstep(0.2, 0.55, rN) * smoothstep(0.93, 0.7, rN) * pow(saturate(o2.y * 0.9 + o2.x * 0.2), 3);
+            float3 behind = Desk(saturate(uv - float2(0, rPx * 2.5 / gScreen.y)), 3);
+            dc += (behind * 1.3 + pw * 0.05) * absorb * caus * 0.85 * kR * sizeK * max(1.0, gHdrPeak * 0.5) * (1 + 2 * gFlash);
+        }
 
         // glint: analytical normal variance (zero non-uniform fwidth artifacts!)
         float3 L = normalize(float3(-0.35, -0.55, -0.76));
@@ -605,6 +701,7 @@ float4 PS_Composite(VOut i) : SV_Target {
         float box = 1 - smoothstep(-ew, ew, length(max(dq, 0)) + min(max(dq.x, dq.y), 0) - 0.03);
         float bars = max(smoothstep(0.012 + ew, 0.012 - ew * 0.5, abs(wq.x)), smoothstep(0.012 + ew, 0.012 - ew * 0.5, abs(wq.y)));
         float glint = box * (1 - 0.8 * bars * gRes) * step(0, cl) * (1 - trapped);
+        glint *= lerp(0.3, 1.0, smoothstep(2.5 * gDpi, 8 * gDpi, rPx));   // a speck of a drop has a speck of a highlight, not a white dot
         dc += pw * float3(1.0, 0.97, 0.92) * gSpecular * glint * lerp(2.2, 2.4, gRes) * (1.0 + 0.4 * saturate(gReflectK - 0.5)) * max(1.0, gHdrPeak * 0.85);
         dc += pw * float3(0.6, 0.66, 0.9) * gBoltTint * gFlash * upW * 0.6;
 
@@ -692,7 +789,9 @@ float4 PS_Composite(VOut i) : SV_Target {
     if (gIceVis > 0.003) {
         float meltAmt = gIceTex.SampleLevel(gLinear, uv, 0).r;
         float intact = (1 - smoothstep(0.1, 0.7, meltAmt)) * (1 - smoothstep(0.25, 0.75, innerClear)) * gIceVis;
-        FrostLook fl = FrostShade(i.pos.xy, pp, aspect);
+        FrostLook fl = (FrostLook)0;
+        float4 fA = gFrostA.SampleLevel(gLinear, uv, 0);
+        fl.fern = fA.x; fl.haze = fA.y; fl.off = fA.zw; fl.facet = gFrostB.SampleLevel(gLinear, uv, 0).r;
         float hz2 = fl.haze * intact;
         float fe = fl.fern * intact;
         if (hz2 > 0.002 || fe > 0.002) {
@@ -727,6 +826,7 @@ float4 PS_Composite(VOut i) : SV_Target {
             if (abs(d.x) > rad * 2.4 || abs(d.y) > rad * 2.4) continue;
             float life = saturate(sp.w / max(sm.y, 1.0));
             float melt = smoothstep(0.15, 1.0, life);
+            d.x /= max(sm.z, 0.5);   // each splat is a little wider or taller (SplatCB aspect)
             // Slight downward sag as it melts
             d.y -= life * life * rad * 0.22;
             float dist = length(d) / max(rad, 1.0);
@@ -800,12 +900,13 @@ float4 PS_Composite(VOut i) : SV_Target {
                     wetWinA = max(wetWinA, riv * 0.55);
                 }
             }
-            break;
+            // inside this window: the ones behind are hidden. In its outer margin a lower window's bezel still shows.
+            if (px.x >= r.x && px.x <= r.z && px.y >= r.y && px.y <= r.w) break;
         }
     }
 
     // ---- glass coverage & soft focused-window clearing (leaves lyrics intact!)
-    float a = saturate(max(max(cov * gDropAlpha, dens * 1.8), max(inner * 1.6, wet * 0.9 * gRefraction)));
+    float a = saturate(max(max(cov * gDropAlpha, dens * 1.8), max(inner * 1.6, wet * 0.45 * gRefraction)));   // a wet trail is a faint lens, not a painted stripe
     a = max(a, saturate(hz * 1.6));
     a = max(a, saturate(pulseEnv * 2.2));
     if (pulseEnv > 0.001) col += pw * float3(0.05, 0.055, 0.065) * max(pulseWave, 0) * (1 + 2 * gFlash);
@@ -836,7 +937,10 @@ float4 PS_Composite(VOut i) : SV_Target {
     uint dn = Hash((uint)i.pos.x * 1973u ^ (uint)i.pos.y * 9277u ^ gFrame * 26699u);
     float dVal = ((dn & 0xffffu) / 65535.0 - 0.5) / 255.0;
     o.a = saturate(o.a + dVal * step(0.004, o.a) * step(o.a, 0.996));
-    o.rgb = max(0, o.rgb + dVal * pw * 0.5 * step(0.004, o.a));
+    // the dither breaks 8-bit banding; HDR outputs are 10-bit or float, so a quarter of it, and never on a pixel that is
+    // black (an OLED's true 0 nits stays 0)
+    float lit0 = step(1e-5, max(o.r, max(o.g, o.b)));
+    o.rgb = max(0, o.rgb + dVal * pw * (gHdrOn > 0.5 ? 0.125 : 0.5) * step(0.004, o.a) * lit0);
 
     // ---- legibility scrim
     float scrimK = 0;
@@ -873,14 +977,37 @@ float4 PS_Composite(VOut i) : SV_Target {
     }
 
     // ---- lightning: volumetric cloud-top sheet glow + room illumination + lyric shadows
+    // caustics: every drop on the glass is a little lens. Light from the sun (or a flash) passes it at an angle and is
+    // focused into a bright spot on whatever is behind, a little way off toward the light's far side; the spots crawl
+    // along as the drops run. Where the field curves down hardest (a drop's crown) the focus is tightest.
+    {
+        float lightK = saturate(gSun) * saturate(1 - gDarkness * 1.2) + saturate(gFlash) * 1.6;
+        if (lightK > 0.01 && gGlass > 0.01 && cap) {
+            float2 toL = gSun > 0.01 ? normalize(gSunPx - i.pos.xy) : float2(0, -1);
+            float layerDepth = 14 * gDpi * (1 + 1.5 * gWinDepth * saturate(WinLayer(i.pos.xy) / 3.0));
+            float3 cc = 0;
+            [unroll] for (int ch = 0; ch < 3; ch++) {
+                // a slightly different reach for red, green and blue: thin coloured fringes at the edges of each spot
+                float2 q = uv + toL * layerDepth * (1 + (ch - 1) * 0.08) / gScreen;
+                float2 e = 3.0 * gDpi / gScreen;
+                float c0 = gField.SampleLevel(gLinear, q, 0).r;
+                float lap = gField.SampleLevel(gLinear, q + float2(e.x, 0), 0).r + gField.SampleLevel(gLinear, q - float2(e.x, 0), 0).r +
+                            gField.SampleLevel(gLinear, q + float2(0, e.y), 0).r + gField.SampleLevel(gLinear, q - float2(0, e.y), 0).r - 4 * c0;
+                float k = saturate(-lap * 3.5) * smoothstep(0.25, 0.7, c0);
+                cc[ch] = k * k;
+            }
+            float3 lightCol = gSun > 0.01 ? gSunCol : float3(0.85, 0.9, 1.0) * gBoltTint;
+            o.rgb += cc * lightCol * pw * lightK * gGlass * 0.9 * (1 - letterA) * max(1.0, gHdrPeak * 0.5);
+        }
+    }
     if (gFlash > 0.001) {
-        float bx = gBoltOn > 0.5 ? gBoltPos.x / gScreen.x : 0.5;
+        float bx = gBoltOn > 0.1 ? gBoltPos.x / gScreen.x : 0.5;   // 0.25: the bolt is on the neighbouring screen (off this edge)
         float cloud = exp(-pow((uv.x - bx) * 1.9, 2.0)) * smoothstep(0.62, 0.0, uv.y) * (0.65 + 0.55 * VN(pp * 4.5 + float2(gHazeOff * 1.5, 0)));
         float sky = (1.15 - uv.y * 0.45) + cloud * 0.85;
         float3 lit = cap ? Desk(uv, 0) * 0.85 : 0;
         float shade = 0;
         if (gHasLyrics > 0.5 && gFx > 0.001 && letterA < 0.98) {
-            float2 Lp = gBoltOn > 0.5 ? float2(gBoltPos.x, -gScreen.y * 0.5) : float2(i.pos.x + (gWind * 0.3) * gScreen.y, -gScreen.y * 3);
+            float2 Lp = gBoltOn > 0.1 ? float2(gBoltPos.x, -gScreen.y * 0.5) : float2(i.pos.x + (gWind * 0.3) * gScreen.y, -gScreen.y * 3);
             float2 dir = normalize(Lp - i.pos.xy);
             float stepPx = 22 * gDpi;
             [loop] for (int k = 1; k <= 18; k++) {
@@ -891,7 +1018,8 @@ float4 PS_Composite(VOut i) : SV_Target {
             }
             shade *= (1 - letterA) * 0.9 * gFx;
         }
-        o.rgb += flashK * sky * (lit * lerp(1, gBoltTint, 0.25) + pw * float3(0.72, 0.78, 1.0) * gBoltTint * (0.14 + 0.12 * cloud) * max(1.0, gHdrPeak * 0.7)) * (1 - shade) * fcm;
+        float3 flashAdd = flashK * sky * (lit * lerp(1, gBoltTint, 0.25) + pw * float3(0.72, 0.78, 1.0) * gBoltTint * (0.14 + 0.12 * cloud) * max(1.0, gHdrPeak * 0.7)) * (1 - shade) * fcm;
+        o.rgb += flashAdd;
     }
     // SDR soft-knee highlight roll-off: preserves hue & prevents harsh clipping on SDR monitors while leaving full HDR headroom intact
     if (gHdrPeak <= 1.05 && o.a > 0.001) {

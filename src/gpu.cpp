@@ -6,6 +6,8 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <future>
+#include <algorithm>
 
 Gpu g_gpu;
 
@@ -16,6 +18,33 @@ std::mutex g_preMu;
 std::unordered_map<std::string, ComPtr<ID3DBlob>> g_pre;
 std::atomic<int> g_preGen{0};
 std::thread g_preThread;
+std::atomic<int> g_diskHits{0};
+// one compile per shader at a time: the frame that needs a shader the precompile threads are already building waits
+// for that result instead of compiling it a second time
+std::mutex g_flightMu;
+std::unordered_map<std::string, std::shared_future<ComPtr<ID3DBlob>>> g_flight;
+
+uint64_t Fnv(uint64_t h, const void* p, size_t n) {
+    auto* b = (const uint8_t*)p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+std::string ReadAll(const std::wstring& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+std::wstring CacheDir() {
+    static std::wstring dir = [] {
+        wchar_t base[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+        if (!n || n >= MAX_PATH) return std::wstring();
+        std::wstring d = std::wstring(base) + L"\\overcast\\shader_cache";
+        std::error_code ec;
+        std::filesystem::create_directories(d, ec);
+        return ec ? std::wstring() : d;
+    }();
+    return dir;
+}
 ComPtr<ID3DBlob> TakePre(const std::string& key) {
     std::lock_guard<std::mutex> l(g_preMu);
     auto it = g_pre.find(key);
@@ -39,29 +68,41 @@ void Gpu::Precompile() {
     g_preThread = std::thread([this, gen, dir] {
         namespace fs = std::filesystem;
         double t0 = NowSeconds();
-        int n = 0;
         // entry points follow a naming rule: VS, PS, CS, or those with a suffix (PS_Composite, CS_Rain, ...)
         std::regex decl(R"((?:^|\n)[ \t]*(?:\[[^\]]*\][ \t]*)?[\w<>]+[ \t]+((?:VS|PS|CS)(?:_\w+)?)[ \t]*\()");
+        struct Task { std::string file, entry; };
+        std::vector<Task> tasks;
         std::error_code ec;
         for (auto& f : fs::directory_iterator(dir, ec)) {
-            if (g_preGen != gen) return;
             if (f.path().extension() != L".hlsl") continue;
             std::ifstream in(f.path(), std::ios::binary);
             std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             std::string file = Narrow(f.path().filename().wstring());
-            for (std::sregex_iterator it(src.begin(), src.end(), decl), end; it != end; ++it) {
+            for (std::sregex_iterator it(src.begin(), src.end(), decl), end; it != end; ++it) tasks.push_back({file, (*it)[1]});
+        }
+        // the slow ones first (composite takes seconds), spread over a few threads; cache hits take microseconds
+        std::stable_sort(tasks.begin(), tasks.end(), [](const Task& a, const Task& b) { return (a.entry == "PS_Composite") > (b.entry == "PS_Composite"); });
+        std::atomic<size_t> next{0};
+        std::atomic<int> n{0};
+        auto work = [&] {
+            for (size_t i; (i = next++) < tasks.size();) {
                 if (g_preGen != gen) return;   // shaders changed again: a newer pass takes over
-                std::string entry = (*it)[1];
-                const char* profile = entry[0] == 'V' ? "vs_5_0" : entry[0] == 'P' ? "ps_5_0" : "cs_5_0";
-                auto blob = Compile(file.c_str(), entry.c_str(), profile);
+                const Task& t = tasks[i];
+                const char* profile = t.entry[0] == 'V' ? "vs_5_0" : t.entry[0] == 'P' ? "ps_5_0" : "cs_5_0";
+                auto blob = Compile(t.file.c_str(), t.entry.c_str(), profile);
                 if (!blob) continue;
                 std::lock_guard<std::mutex> l(g_preMu);
                 if (g_preGen != gen) return;   // check generation under lock so stale blobs never slip in
-                g_pre[file + ":" + entry] = blob;
+                g_pre[t.file + ":" + t.entry] = blob;
                 n++;
             }
-        }
-        LOG("shaders: %d compiled ahead in %.2f s", n, NowSeconds() - t0);
+        };
+        unsigned hw = std::max(2u, std::thread::hardware_concurrency());
+        std::vector<std::thread> pool;
+        for (unsigned k = 1; k < std::min(4u, hw - 1); k++) pool.emplace_back(work);
+        work();
+        for (auto& th : pool) th.join();
+        LOG("shaders: %d ready ahead in %.2f s (%d from the disk cache)", n.load(), NowSeconds() - t0, g_diskHits.load());
     });
 }
 
@@ -180,15 +221,53 @@ static ComPtr<ID3DBlob> CompileFallback(const char* entry, const char* profile) 
     return code;
 }
 
+// Compiled bytecode is kept on disk, keyed by a hash of the shader, every include beside it, the entry point, the
+// profile and the flags: a second start loads it in microseconds instead of compiling for seconds.
 ComPtr<ID3DBlob> Gpu::Compile(const char* file, const char* entry, const char* profile) {
     std::wstring path = shaderDir + L"\\" + Widen(file);
-    ComPtr<ID3DBlob> code, err;
     UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
-    HRESULT hr = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, profile, flags, 0, &code, &err);
-    if (FAILED(hr)) {
-        LOG("shader %s:%s failed: %s", file, entry, err ? (const char*)err->GetBufferPointer() : "file not found");
-        return nullptr;
+    std::string src = ReadAll(path);
+    uint64_t h = Fnv(1469598103934665603ull, src.data(), src.size());
+    {
+        namespace fs = std::filesystem;
+        std::vector<fs::path> inc;
+        std::error_code ec;
+        for (auto& f : fs::directory_iterator(shaderDir, ec)) if (f.path().extension() == L".hlsli") inc.push_back(f.path());
+        std::sort(inc.begin(), inc.end());
+        for (auto& f : inc) { std::string t = ReadAll(f.wstring()); h = Fnv(h, t.data(), t.size()); }
     }
+    h = Fnv(h, entry, strlen(entry)); h = Fnv(h, profile, strlen(profile)); h = Fnv(h, &flags, sizeof flags);
+    char hex[24]; snprintf(hex, sizeof hex, "%016llx", (unsigned long long)h);
+    std::string key = std::string(file) + "_" + entry + "_" + hex;
+
+    std::promise<ComPtr<ID3DBlob>> mine;
+    {
+        std::unique_lock<std::mutex> l(g_flightMu);
+        auto it = g_flight.find(key);
+        if (it != g_flight.end()) { auto f = it->second; l.unlock(); return f.get(); }
+        g_flight[key] = mine.get_future().share();
+    }
+    ComPtr<ID3DBlob> code;
+    std::wstring dir = CacheDir(), cso = dir.empty() ? std::wstring() : dir + L"\\" + Widen(key) + L".cso";
+    if (!cso.empty()) {
+        std::string bin = ReadAll(cso);
+        if (!bin.empty() && SUCCEEDED(D3DCreateBlob(bin.size(), &code))) { memcpy(code->GetBufferPointer(), bin.data(), bin.size()); g_diskHits++; }
+        else code.Reset();
+    }
+    if (!code) {
+        ComPtr<ID3DBlob> err;
+        HRESULT hr = D3DCompileFromFile(path.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, profile, flags, 0, &code, &err);
+        if (FAILED(hr)) {
+            LOG("shader %s:%s failed: %s", file, entry, err ? (const char*)err->GetBufferPointer() : "file not found");
+            code.Reset();
+        } else if (!cso.empty()) {
+            std::wstring tmp = cso + L".tmp";   // write then rename: a crash never leaves half a file under the real name
+            { std::ofstream out(tmp, std::ios::binary); out.write((const char*)code->GetBufferPointer(), code->GetBufferSize()); }
+            MoveFileExW(tmp.c_str(), cso.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    mine.set_value(code);
+    { std::lock_guard<std::mutex> l(g_flightMu); g_flight.erase(key); }
     return code;
 }
 

@@ -11,6 +11,11 @@ constexpr Target kRain  {0.30f, 0.0f, 0.0f, 0.0f, 0.08f, 0.15f, 0.16f, 0.15f, 0.
 constexpr Target kStorm {0.85f, 0.0f, 0.85f, 1.0f, 0.45f, 0.90f, 0.42f, 0.15f, 0.70f, 0.12f};
 constexpr Target kSnow  {0.0f, 0.55f, 0.0f, 0.0f, 0.12f, 0.30f, 0.12f, 0.20f, 0.08f, 0.15f};
 constexpr Target kClear {0.0f, 0.0f, 0.0f, 0.0f, 0.04f, 0.08f, 0.0f, 0.02f, 0.05f, 0.04f};
+// a wintry song that gets loud: driven snow; a calm, dreamy one: still mist
+constexpr Target kBlizzard {0.0f, 1.0f, 0.0f, 0.0f, 0.75f, 1.0f, 0.30f, 0.35f, 0.05f, 0.30f};
+constexpr Target kMist     {0.05f, 0.0f, 0.0f, 0.0f, 0.03f, 0.05f, 0.12f, 0.70f, 0.30f, 0.35f};
+constexpr int kTargets = 6;
+const Target* kAll[kTargets] = {&kRain, &kStorm, &kSnow, &kClear, &kBlizzard, &kMist};
 
 struct Field { float Settings::* f; float Target::* t; bool sign; };
 constexpr Field kFields[] = {
@@ -21,7 +26,7 @@ constexpr Field kFields[] = {
 };
 constexpr int N = (int)(sizeof kFields / sizeof kFields[0]);
 float g_delta[N], g_out[N];      // what was added, and the value written (to see whether someone else changed the field since)
-float wRain, wStorm, wSnow, wClear;
+float wRain, wStorm, wSnow, wClear, wBliz, wMist;
 int lastSection = 0, lastDrop = 0; bool seen = false;
 double clockT = 0, strikeAfter = 0;
 }
@@ -38,7 +43,7 @@ Moments Apply(Settings& eff, bool on, bool playing, const MusicState& ms, float 
     clockT += dt;
     const kinetic::SongMood sm = kinetic::CurrentMood();
     const bool live = on && playing && ms.silence < 0.9f && amount > 0.01f;
-    float tRain = 0, tStorm = 0, tSnow = 0, tClear = 0;
+    float tRain = 0, tStorm = 0, tSnow = 0, tClear = 0, tBliz = 0, tMist = 0;
     if (live) {
         const float calm = 1 - Clamp01(level * 1.6f);
         const float loud = Clamp01((level - 0.5f) * 3.0f + ms.drop * 0.5f + ms.build * 0.4f);
@@ -46,20 +51,26 @@ Moments Apply(Settings& eff, bool on, bool playing, const MusicState& ms, float 
         tClear = sm.valid ? Clamp01(sm.sunny * 2.0f + std::max(0.0f, sm.warmth - 0.6f) + std::max(0.0f, 0.4f - sm.darkness) * 0.8f) * (1 - sm.sad) * (0.4f + 0.6f * Clamp01(level * 1.5f)) : 0.0f;
         tStorm = loud * (1 - tSnow) * (1 - 0.7f * tClear);
         tRain = Clamp01((sm.valid ? sm.sad : 0.0f) * 0.9f + calm * 0.55f * (sm.valid ? 1.0f : 0.6f)) * (1 - tSnow) * (1 - tClear) * (1 - tStorm);
-        float sum = tRain + tStorm + tSnow + tClear;
-        if (sum > 1) { tRain /= sum; tStorm /= sum; tSnow /= sum; tClear /= sum; }
+        tBliz = tSnow * loud; tSnow *= 1 - loud;
+        // dreamy: very calm and not sad, neither wintry nor sunny
+        tMist = sm.valid ? Clamp01(calm * 1.4f - 0.5f) * (1 - sm.sad) * (1 - tSnow - tBliz) * (1 - tClear) * 0.8f : 0.0f;
+        tRain *= 1 - tMist;
+        float sum = tRain + tStorm + tSnow + tClear + tBliz + tMist;
+        if (sum > 1) { tRain /= sum; tStorm /= sum; tSnow /= sum; tClear /= sum; tBliz /= sum; tMist /= sum; }
     }
     // a few seconds to settle, so a song change or a drop rolls in like weather
     wRain = Approach(wRain, tRain, 0.45f, dt); wStorm = Approach(wStorm, tStorm, 0.7f, dt);
     wSnow = Approach(wSnow, tSnow, 0.35f, dt);  wClear = Approach(wClear, tClear, 0.35f, dt);
+    wBliz = Approach(wBliz, tBliz, 0.5f, dt);    wMist = Approach(wMist, tMist, 0.25f, dt);
+    const float ws[kTargets] = {wRain, wStorm, wSnow, wClear, wBliz, wMist};
     const float k = std::min(1.0f, amount) * 0.85f;
-    if (wRain + wStorm + wSnow + wClear > 0.002f) {
+    if (wRain + wStorm + wSnow + wClear + wBliz + wMist > 0.002f) {
         for (int i = 0; i < N; i++) {
             const Field& fd = kFields[i];
             float base = eff.*(fd.f), d = 0;
-            for (int m = 0; m < 4; m++) {
-                const Target& tg = m == 0 ? kRain : m == 1 ? kStorm : m == 2 ? kSnow : kClear;
-                float w = (m == 0 ? wRain : m == 1 ? wStorm : m == 2 ? wSnow : wClear) * k;
+            for (int m = 0; m < kTargets; m++) {
+                const Target& tg = *kAll[m];
+                float w = ws[m] * k;
                 float want = tg.*(fd.t);
                 if (fd.sign && base < 0) want = -want;
                 d += w * (want - base);

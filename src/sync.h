@@ -14,6 +14,7 @@ double Offset();
 float Confidence();
 // Forget what was learned for the playing song (also on disk) and start listening for the vocals from scratch.
 void Resync();
+void Shutdown();   // saves the learned offsets and waits for the write (at exit)
 // Offline harness: "--sync-test <audio> <lrc | artist|title> [--inject S | --sweep] [--browser | --both] ...".
 // Returns -1 when the command line asks for no test, else the exit code.
 int RunTest(int argc, wchar_t** argv);

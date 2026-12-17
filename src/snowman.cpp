@@ -163,6 +163,7 @@ struct Shared {
     SRWLOCK lock = SRWLOCK_INIT;
     std::vector<Circle> balls;
     std::vector<RECT> piles;
+    std::vector<RECT> wins;   // visible windows (front to back): the hook tells desktop from window without asking Windows
     bool enabled = false;
 } g_sh;
 enum EvType { kDown, kUp, kRDown, kDiag };
@@ -177,14 +178,12 @@ HHOOK g_hook{};
 
 void Push(EvType t, POINT p) { std::lock_guard<std::mutex> l(g_evMu); g_events.push_back({t, p}); }
 
-// the bare desktop (wallpaper and icons), not a window: snow lying there can be picked up
-bool DesktopAt(POINT p) {
-    HWND h = WindowFromPoint(p);
-    if (!h) return true;
-    HWND root = GetAncestor(h, GA_ROOT);
-    wchar_t cls[64] = {};
-    GetClassNameW(root ? root : h, cls, 64);
-    return !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"overcast.overlay");
+// the bare desktop (wallpaper and icons), not a window: snow lying there can be picked up. Called on the hook
+// thread with the shared lock held: the window rectangles from the tracker, no WindowFromPoint (which can block on a
+// hung window, and a low-level hook that blocks is dropped by Windows).
+bool DesktopAtLocked(POINT p) {
+    for (const RECT& r : g_sh.wins) if (PtInRect(&r, p)) return false;
+    return true;
 }
 
 // called on the hook thread: must be quick (Windows drops a slow hook)
@@ -200,10 +199,10 @@ bool Grabbable(POINT p, bool right, bool checkDesktop) {
             for (auto& r : g_sh.piles)
                 if (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom) { onPile = true; break; }
     }
+    bool desk = onPile && (!checkDesktop || DesktopAtLocked(p));
     ReleaseSRWLockShared(&g_sh.lock);
     if (onBall) return true;
-    if (onPile) return !checkDesktop || DesktopAt(p);
-    return false;
+    return desk;
 }
 
 LRESULT CALLBACK MouseProc(int code, WPARAM w, LPARAM l) {
@@ -228,15 +227,33 @@ LRESULT CALLBACK MouseProc(int code, WPARAM w, LPARAM l) {
     return CallNextHookEx(nullptr, code, w, l);
 }
 
+// The low-level mouse hook costs a context switch into this thread for every mouse event in the whole system
+// (1000-8000 a second with a gaming mouse). It is only attached while there is snow or a snowman to grab.
+constexpr UINT kHookOn = WM_APP + 1, kHookOff = WM_APP + 2;
+std::atomic<bool> g_hookWanted{false};
 void HookThread() {
     MSG msg;
     PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);   // the queue exists before anyone posts to it
     g_hookThreadId = GetCurrentThreadId();
-    g_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(nullptr), 0);
-    if (!g_hook) LOG("snowmen: mouse hook failed (%lu): snowmen cannot be built by hand", GetLastError());
     g_hookReady = true;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {}
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (msg.message == kHookOn && !g_hook) {
+            g_hook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(nullptr), 0);
+            if (!g_hook) LOG("snowmen: mouse hook failed (%lu): snowmen cannot be built by hand", GetLastError());
+        } else if (msg.message == kHookOff && g_hook) {
+            UnhookWindowsHookEx(g_hook);
+            g_hook = nullptr;
+            g_leftOurs = false; g_rightOurs = false;
+        }
+    }
     if (g_hook) UnhookWindowsHookEx(g_hook);
+    g_hook = nullptr;
+}
+void WantHook(bool want) {
+    if (g_hookWanted.exchange(want) == want) return;
+    DWORD tid = g_hookThreadId.load();
+    if (tid) PostThreadMessageW(tid, want ? kHookOn : kHookOff, 0, 0);
+    else g_hookWanted = !want;   // the thread is not up yet: try again next frame
 }
 
 // ---------------------------------------------------------------- dragging
@@ -355,7 +372,8 @@ void UpdateHeld(Ball& b, float dt, POINT cur) {
     g_drag.rolling = roll;
     if (roll) {
         float nx = b.x + (tx - b.x) * (1 - std::exp(-dt * 26.0f));
-        nx = std::clamp(nx, s->x0 + b.r * 0.3f, s->x1 - b.r * 0.3f);
+        float lo = s->x0 + b.r * 0.3f, hi = s->x1 - b.r * 0.3f;
+        nx = lo <= hi ? std::clamp(nx, lo, hi) : 0.5f * (s->x0 + s->x1);   // a ledge narrower than the ball: its middle
         float dx = nx - b.x;
         float h = PileH(*s, nx);
         float sink = std::min(h * 0.35f, b.r * 0.22f);
@@ -886,8 +904,15 @@ void Update(double dtD, const Settings& s, const WindowTracker& tracker, std::ve
         b.tilt += (tiltT - b.tilt) * (1 - std::exp(-dt * 14.0f));
     }
 
-    const bool enabled = on && !paused && (snowing || !g_balls.empty());
+    const bool enabled = on && !paused && (snowing || !g_balls.empty() || g_sky.hasSnowLedges);
+    {
+        AcquireSRWLockExclusive(&g_sh.lock);
+        const auto& w = tracker.Windows();
+        g_sh.wins.assign(w.begin(), w.end());
+        ReleaseSRWLockExclusive(&g_sh.lock);
+    }
     PublishShapes(enabled);
+    if (!g_snapshotMode) WantHook(enabled || g_drag.id >= 0);
     if (!g_snapshotMode && g_dirty && g_time > g_saveAt) { g_saveAt = g_time + 20; Save(); }
 }
 
@@ -962,7 +987,7 @@ float HoverGlow(const RECT& mr, float& x, float& y) {
     if (!hit) return 0;
     // the same rule as a press: snow on the bare desktop (looked up at most every 100 ms)
     static double at = -1; static bool desk = false; static POINT where{};
-    if (g_time - at > 0.1 || where.x != g_cursor.x || where.y != g_cursor.y) { at = g_time; where = g_cursor; desk = g_snapshotMode || DesktopAt(g_cursor); }
+    if (g_time - at > 0.1 || where.x != g_cursor.x || where.y != g_cursor.y) { at = g_time; where = g_cursor; if (g_snapshotMode) desk = true; else { AcquireSRWLockShared(&g_sh.lock); desk = DesktopAtLocked(g_cursor); ReleaseSRWLockShared(&g_sh.lock); } }
     return desk ? 1.0f : 0.0f;
 }
 

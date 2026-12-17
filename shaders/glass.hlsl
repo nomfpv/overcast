@@ -141,7 +141,7 @@ float4 PS_FogUpdate(FsV i) : SV_Target {
     float nFront = VNoise(p * 55 + 3.1) * 0.65 + VNoise(p * 150 + 9.7) * 0.35;
 
     float r = s.r;
-    float rate = spd * 0.05 * (0.4 + 1.2 * nSlow);
+    float rate = spd * 0.05 * (0.4 + 1.2 * nSlow) * (1 + 2.5 * gRain);   // hard rain re-mists the pane fast: old trails fade instead of piling into stripes
     float drop = max(r - min(min(sl.r, sr.r), min(sd.r, su.r)), 0);
     float v = spd * 0.0013 * (0.12 + 1.8 * nFront * nFront);
     float erode = min(v * drop / t.y * dt, drop);
@@ -211,6 +211,12 @@ float4 PS_IceUpdate(FsV i) : SV_Target {
         breath *= 1 - wipe;
         ice = min(max(ice, wipe) + 0.5 * warm * 0.5, 1);
     }
+    // Fogged Glass: the sung words breathe onto the pane. Their halo condenses into the breath fog and lingers, fading
+    // slowly after the line has gone, so the words leave a ghost on the glass.
+    if (gFoggedLyrics > 0.5) {
+        float halo = gFxMask.SampleLevel(gFxLin, uv, 2.0).a * 0.7 + gFxMask.SampleLevel(gFxLin, uv, 3.5).a * 0.5;
+        breath = min(max(breath, 0) + dt * 0.9 * halo * (0.75 - breath), 0.75);
+    }
     // the glowing words warm the pane
     if (gMelt > 0.001) {
         float warm = gFxMask.SampleLevel(gFxLin, uv, 1.0).a * 0.8 + gFxMask.SampleLevel(gFxLin, uv, 3.0).a * 0.6;
@@ -270,8 +276,8 @@ float4 PS_Stamp(StV i) : SV_Target {
     if (i.par.z < 0.5) {
         // organic meandering wake with softer, pinched edges so cleared mist trails never read as straight vertical bars
         float n = VNoise(i.p / max(r, 2.0) * 0.55 + 61.7 + i.par.w * 19.0) * 0.65 + VNoise(i.p / max(r, 2.0) * 1.7 + 5.3) * 0.35;
-        float rw = r * (0.78 + 0.32 * n);
-        float soft = max(px * 1.6, r * 0.22);
+        float rw = r * (0.46 + 0.22 * n);   // the contact line pinches: a runner's clear path is narrower than the drop
+        float soft = max(px * 1.0, r * 0.12);
         float prof = 1 - smoothstep(rw - soft, rw + soft, d);
         float ridge = smoothstep(rw - soft, rw + 1.2 * soft, d) * (1 - smoothstep(rw + 0.14 * r, rw + 0.55 * r + 2 * px, d));
         o = float4(strength * prof, strength * prof, strength * 0.85 * ridge, 0);

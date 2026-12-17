@@ -51,11 +51,11 @@ struct Dir {
 std::vector<Dir> MakeDirs() {
     std::vector<Dir> d;
     auto add = [&](Style s, std::vector<Face> heroAlt, std::vector<int> verseAlt) { d.push_back({s, heroAlt, verseAlt}); };
-    { Style s; s.name = "Neon Night";
+    { Style s; s.name = "Neon Night"; s.depth = 0.45f; s.streak = 0.55f; s.chromaBase = 0.25f;
       s.hero = Face::Heavy; s.chorus = Face::Black; s.support = Face::Light; s.thin = Face::Thin; s.soft = Face::Serif;
       s.pal = PalDuo; s.sat = 1.05f; s.hot = 1.1f; s.sweep = SwGlow; s.cam = CamPunch; s.glow = 1.1f;
       add(s, {Face::Heavy, Face::Cond, Face::Impact}, {ERise, EDrop}); }
-    { Style s; s.name = "Editorial";
+    { Style s; s.name = "Editorial"; s.depth = 0.00f; s.streak = 0.20f; s.chromaBase = 0.12f;
       s.hero = Face::SerifBlack; s.chorus = Face::SerifItal; s.support = Face::Light; s.thin = Face::SansThin; s.soft = Face::SerifItal;
       s.outlineUnlit = false; s.pal = PalWarm; s.sat = 0.55f; s.hot = 0.8f;
       s.enterVerse = EFade; s.enterSupport = EFade; s.enterHero = EFade; s.enterBridge = ETrack; s.dropGlitch = false;
@@ -63,7 +63,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {1.3f, 0.15f, 1, 0.3f, 0, 1.2f, 0.8f}; std::copy(w, w + 7, s.w);
       s.align = AlLeft; s.size = 0.9f; s.chorusSize = 0.88f; s.glow = 0.35f; s.threshold = 1.2f; s.chroma = 0; s.grain = 0.008f; s.shadow = 0.55f; s.echoes = false;
       add(s, {Face::SerifBlack, Face::SerifItal}, {EFade, ERise}); }
-    { Style s; s.name = "Brutalist";
+    { Style s; s.name = "Brutalist"; s.depth = 0.75f; s.streak = 0.25f; s.chromaBase = 0.15f;
       s.hero = Face::Impact; s.chorus = Face::Black; s.support = Face::MonoLight; s.thin = Face::MonoLight; s.soft = Face::MonoBold;
       s.outlineUnlit = false; s.pal = PalRed; s.sat = 1; s.hot = 1.2f;
       s.enterVerse = EDrop; s.enterSupport = EDrop; s.enterHero = ESlam; s.enterBridge = ERise;
@@ -72,7 +72,7 @@ std::vector<Dir> MakeDirs() {
       s.align = AlLeft; s.size = 1.12f; s.chorusSize = 1.1f; s.glow = 0.4f; s.threshold = 1.3f; s.chroma = 0.4f; s.grain = 0.03f; s.shadow = 0.6f;
       s.echoes = false; s.labels = false; s.counter = true; s.brackets = true;
       add(s, {Face::Impact, Face::Black, Face::Tall}, {EDrop, ESlam}); }
-    { Style s; s.name = "Cold Minimal";
+    { Style s; s.name = "Cold Minimal"; s.depth = 0.00f; s.streak = 0.15f; s.chromaBase = 0.08f;
       s.hero = Face::SansThin; s.chorus = Face::SansBlack; s.support = Face::Light; s.thin = Face::SansThin; s.soft = Face::SansThin;
       s.outlineUnlit = false; s.pal = PalCold; s.sat = 0.5f; s.hot = 0.8f;
       s.enterVerse = EFade; s.enterSupport = EFade; s.enterHero = EFade; s.enterBridge = EFade; s.dropGlitch = false;
@@ -80,7 +80,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {1.3f, 0.4f, 1, 0.3f, 0, 0.8f, 1}; std::copy(w, w + 7, s.w);
       s.align = AlCentre; s.size = 0.85f; s.glow = 0.45f; s.threshold = 1.1f; s.chroma = 0; s.grain = 0; s.shadow = 0.45f; s.echoes = false; s.labels = false;
       add(s, {Face::SansThin, Face::GeoLight}, {EFade, ETrack}); }
-    { Style s; s.name = "Warm Analogue";
+    { Style s; s.name = "Warm Analogue"; s.depth = 0.25f; s.streak = 0.25f; s.chromaBase = 0.15f;
       s.hero = Face::Slab; s.chorus = Face::Slab; s.support = Face::GeoLight; s.thin = Face::TallLight; s.soft = Face::SerifItal;
       s.outlineUnlit = false; s.pal = PalWarm; s.sat = 0.85f; s.hot = 0.9f;
       s.enterVerse = ERise; s.enterSupport = ERise; s.enterHero = EFade; s.enterBridge = ETrack; s.dropGlitch = false;
@@ -88,7 +88,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {1, 0.5f, 1.3f, 0.7f, 0.2f, 0.8f, 1}; std::copy(w, w + 7, s.w);
       s.glow = 0.7f; s.chroma = 0.25f; s.grain = 0.04f; s.echoes = false;
       add(s, {Face::Slab, Face::SerifBlack}, {ERise, EFade}); }
-    { Style s; s.name = "Dream";
+    { Style s; s.name = "Dream"; s.depth = 0.20f; s.streak = 0.40f; s.chromaBase = 0.30f;
       s.hero = Face::GeoLight; s.chorus = Face::SerifItal; s.support = Face::GeoLight; s.thin = Face::GeoLight; s.soft = Face::SerifItal;
       s.supportMode = 1; s.outlineUnlit = false; s.pal = PalPastel; s.sat = 0.6f; s.hot = 1.0f;
       s.enterVerse = ETrack; s.enterSupport = ETrack; s.enterHero = EFade; s.enterBridge = ETrack; s.dropGlitch = false;
@@ -96,7 +96,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {1, 0.2f, 0.8f, 0.3f, 0, 1.7f, 1}; std::copy(w, w + 7, s.w);
       s.align = AlCentre; s.size = 0.95f; s.glow = 1.4f; s.threshold = 0.8f; s.chroma = 0.2f; s.grain = 0.01f; s.shadow = 0.3f;
       add(s, {Face::GeoLight, Face::SerifItal}, {ETrack, EFade}); }
-    { Style s; s.name = "Hyper";
+    { Style s; s.name = "Hyper"; s.depth = 0.65f; s.streak = 0.70f; s.chromaBase = 0.50f;
       s.hero = Face::Wide; s.chorus = Face::Wide; s.support = Face::MonoBold; s.thin = Face::MonoLight; s.soft = Face::Wide;
       s.pal = PalDuo; s.sat = 1.3f; s.hot = 1.4f;
       s.enterVerse = EDrop; s.enterSupport = EGlitch; s.enterHero = ESlam; s.enterBridge = EDrop;
@@ -104,7 +104,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {0.6f, 1.2f, 0.8f, 1.2f, 1.2f, 0.2f, 1}; std::copy(w, w + 7, s.w);
       s.align = AlLoose; s.tilt = 4; s.glow = 1.3f; s.chroma = 1.6f; s.grain = 0.015f; s.brackets = true;
       add(s, {Face::Wide, Face::GeoBlack}, {EDrop, EGlitch}); }
-    { Style s; s.name = "Terminal";
+    { Style s; s.name = "Terminal"; s.depth = 0.00f; s.streak = 0.35f; s.chromaBase = 0.30f;
       s.hero = Face::MonoBold; s.chorus = Face::MonoBold; s.support = Face::MonoLight; s.thin = Face::MonoLight; s.soft = Face::MonoLight;
       s.outlineUnlit = false; s.pal = PalPhosphor; s.sat = 0.9f; s.hot = 1.0f;
       s.enterVerse = EFade; s.enterSupport = EFade; s.enterHero = EFade; s.enterBridge = EFade; s.dropGlitch = true;
@@ -113,7 +113,7 @@ std::vector<Dir> MakeDirs() {
       s.align = AlLeft; s.size = 0.8f; s.glow = 0.9f; s.threshold = 0.9f; s.chroma = 0.3f; s.grain = 0.02f; s.scan = 0.6f;
       s.echoes = false; s.counter = true; s.brackets = true;
       add(s, {Face::MonoBold}, {EFade}); }
-    { Style s; s.name = "Handwritten";
+    { Style s; s.name = "Handwritten"; s.depth = 0.00f; s.streak = 0.10f; s.chromaBase = 0.00f;
       s.hero = Face::Script; s.chorus = Face::Script; s.support = Face::Type; s.thin = Face::Type; s.soft = Face::Script;
       s.outlineUnlit = false; s.pal = PalWarm; s.sat = 0.6f; s.hot = 0.8f;
       s.enterVerse = ERise; s.enterSupport = ERise; s.enterHero = EFade; s.enterBridge = ETrack; s.dropGlitch = false;
@@ -121,7 +121,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {1.2f, 0.2f, 1.3f, 0.4f, 0, 1, 1}; std::copy(w, w + 7, s.w);
       s.align = AlLoose; s.tilt = 3; s.glow = 0.4f; s.chroma = 0; s.grain = 0.02f; s.shadow = 0.55f; s.echoes = false; s.labels = false;
       add(s, {Face::Script}, {ERise, EFade}); }
-    { Style s; s.name = "Mono Punk";
+    { Style s; s.name = "Mono Punk"; s.depth = 0.55f; s.streak = 0.35f; s.chromaBase = 0.35f;
       s.hero = Face::Tall; s.chorus = Face::Tall; s.support = Face::TallLight; s.thin = Face::TallLight; s.soft = Face::MonoLight;
       s.supportMode = 2; s.pal = PalMono; s.sat = 0; s.hot = 1.2f;
       s.enterVerse = EGlitch; s.enterSupport = ERise; s.enterHero = ESlam; s.enterBridge = ERise;
@@ -129,14 +129,14 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {0.8f, 1.2f, 0.6f, 0.8f, 1.4f, 0.3f, 1}; std::copy(w, w + 7, s.w);
       s.glow = 0.6f; s.threshold = 1.1f; s.chroma = 0.6f; s.grain = 0.035f; s.echoes = false; s.counter = true;
       add(s, {Face::Tall, Face::Cond}, {EGlitch, ERise}); }
-    { Style s; s.name = "Sunset Pop";
+    { Style s; s.name = "Sunset Pop"; s.depth = 0.45f; s.streak = 0.50f; s.chromaBase = 0.25f;
       s.hero = Face::GeoBlack; s.chorus = Face::GeoBlack; s.support = Face::GeoLight; s.thin = Face::GeoLight; s.soft = Face::SerifItal;
       s.outlineUnlit = false; s.pal = PalSunset; s.sat = 1.1f; s.hot = 1.15f;
       s.sweep = SwPop; s.spring = 1.2f; s.cam = CamPunch;
       float w[7] = {1, 0.8f, 1.3f, 1, 0.3f, 0.6f, 1}; std::copy(w, w + 7, s.w);
       s.glow = 1.0f; s.chroma = 0.5f; s.dropGlitch = false;
       add(s, {Face::GeoBlack, Face::SansBlack}, {ERise, EDrop}); }
-    { Style s; s.name = "Velvet";
+    { Style s; s.name = "Velvet"; s.depth = 0.30f; s.streak = 0.45f; s.chromaBase = 0.15f;
       s.hero = Face::SerifBlack; s.chorus = Face::SerifBlack; s.support = Face::Light; s.thin = Face::SansThin; s.soft = Face::SerifItal;
       s.supportMode = 1; s.outlineUnlit = false; s.pal = PalDeep; s.sat = 0.85f; s.hot = 1.1f;
       s.enterVerse = EFade; s.enterSupport = ERise; s.enterHero = EFade; s.enterBridge = ETrack; s.dropGlitch = false;
@@ -144,7 +144,7 @@ std::vector<Dir> MakeDirs() {
       float w[7] = {1.2f, 0.4f, 1.3f, 0.5f, 0.2f, 1.2f, 1}; std::copy(w, w + 7, s.w);
       s.align = AlCentre; s.glow = 1.2f; s.threshold = 0.9f; s.chroma = 0.2f; s.grain = 0.015f; s.labels = false;
       add(s, {Face::SerifBlack, Face::SerifItal}, {EFade, ERise}); }
-    { Style s; s.name = "Fogged Glass";
+    { Style s; s.name = "Fogged Glass"; s.depth = 0.00f; s.streak = 0.25f; s.chromaBase = 0.08f;
       s.hero = Face::Script; s.chorus = Face::SerifItal; s.support = Face::SansThin; s.thin = Face::SansThin; s.soft = Face::SerifItal;
       s.supportMode = 1; s.outlineUnlit = false; s.pal = PalPastel; s.sat = 0.42f; s.hot = 0.85f;
       s.enterVerse = EFade; s.enterSupport = EFade; s.enterHero = EFade; s.enterBridge = ETrack; s.dropGlitch = false;

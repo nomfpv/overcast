@@ -14,8 +14,8 @@ target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
 
 add_executable(overcast WIN32
   src/main.cpp src/gpu.cpp src/capture.cpp src/tracker.cpp src/weather.cpp src/snowman.cpp
-  src/overlay.cpp src/glass_sim.cpp src/settings.cpp src/ui.cpp src/audio.cpp src/snapshot.cpp
-  src/media.cpp src/lyrics.cpp src/analyzer.cpp src/beat.cpp src/textfx.cpp src/kinetic.cpp src/kinetic_demo.cpp src/kinetic_post.cpp src/kinetic_style.cpp src/song_weather.cpp src/sync.cpp third_party/miniz/miniz.c
+  src/overlay.cpp src/glass_sim.cpp src/fluid.cpp src/songprint.cpp src/settings.cpp src/ui.cpp src/audio.cpp src/snapshot.cpp
+  src/media.cpp src/lyrics.cpp src/analyzer.cpp src/beat.cpp src/textfx.cpp src/fontmatch.cpp src/kinetic.cpp src/kinetic_demo.cpp src/kinetic_post.cpp src/kinetic_style.cpp src/song_weather.cpp src/sync.cpp third_party/miniz/miniz.c
   src/lyric_sfx.cpp src/appfeat.cpp src/live_weather.cpp res/overcast.rc)
 target_include_directories(overcast PRIVATE src third_party third_party/miniaudio)
 # A development build looks for shaders and sounds in the source tree first (live shader editing). A build for
@@ -39,7 +39,8 @@ target_link_libraries(overcast PRIVATE imgui d3d11 dxgi dcomp d3dcompiler dwmapi
   windowscodecs d2d1 dwrite dxguid winhttp windowsapp ole32 uuid shell32 user32 gdi32 advapi32 wtsapi32 winmm)
 
 add_custom_command(TARGET overcast POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:overcast>/shaders)
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/shaders $<TARGET_FILE_DIR:overcast>/shaders
+  COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_SOURCE_DIR}/fonts $<TARGET_FILE_DIR:overcast>/fonts)
 
 target_link_options(overcast PRIVATE /DEBUG $<$<CONFIG:Release>:/LTCG>)
 

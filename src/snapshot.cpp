@@ -15,7 +15,7 @@ bool SaveSnapshot(Overlay& o, const std::wstring& path) {
     if (!MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, flat, &flatSrv, nullptr, &flatRtv)) return false;
     if (!MakeTexture(DXGI_FORMAT_B8G8R8A8_UNORM, w, h, D3D11_BIND_RENDER_TARGET, out, nullptr, nullptr, &outRtv)) return false;
 
-    ComPtr<ID3D11ShaderResourceView> overlaySrv = o.snapSrv;
+    ComPtr<ID3D11ShaderResourceView> overlaySrv = o.snapSrv ? o.snapSrv : o.clipSrv;
     if (!overlaySrv && !o.CopyBackBuffer(overlaySrv)) return false;
     if (o.capture.tex) ctx->CopySubresourceRegion(flat.Get(), 0, 0, 0, 0, o.capture.tex.Get(), 0, nullptr);
     else { float zero[4] = {0, 0, 0, 1}; ctx->ClearRenderTargetView(flatRtv.Get(), zero); }

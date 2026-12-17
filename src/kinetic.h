@@ -12,6 +12,10 @@ void Init();
 void Shutdown();
 // Draw this frame's lyrics into the bound FP16 layer (width x height). Returns true if anything was drawn.
 bool Frame(double now, float dt, int width, int height, float paperWhite, const LyricSettings& s);
+// area "beside the active window": the front window on the lyrics screen, in that screen's pixels (none: right <= left)
+void SetAvoid(float left, float top, float right, float bottom);
+// words sung since `seen` (x, y in 0..1 of the lyrics screen, strength), at most maxN; advances `seen`
+int SungSince(uint32_t& seen, float* xy, int maxN);
 // Lightweight track/cover/style update when lyrics are disabled but music-reactive weather look is on.
 void UpdateLookOnly(double now, float dt, const LyricSettings& s);
 float WeatherMood();        // 0..1 energy of the music, for weather that follows the song

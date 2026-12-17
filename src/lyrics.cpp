@@ -43,6 +43,15 @@ const wchar_t* kBrowserUA = L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 std::mutex g_sessMu;
 HINTERNET g_sess = nullptr, g_browserSess = nullptr;
 std::atomic<bool> g_shuttingDown{false};
+// detached workers (fetches, provider queries, keep-warm touches) are counted so Stop can wait for them
+// before it closes the sessions they use
+std::mutex g_workMu;
+std::condition_variable g_workCv;
+int g_workers = 0;
+struct WorkerRef {
+    WorkerRef() { std::lock_guard<std::mutex> l(g_workMu); g_workers++; }
+    ~WorkerRef() { std::lock_guard<std::mutex> l(g_workMu); if (--g_workers == 0) g_workCv.notify_all(); }
+};
 HINTERNET Session(bool browser = false) {
     std::lock_guard<std::mutex> l(g_sessMu);
     if (g_shuttingDown) return nullptr;
@@ -70,6 +79,10 @@ struct HttpOpt {
     HINTERNET session = nullptr;    // own session (the idle probe needs connection pools of its own)
 };
 
+// requests that failed for reasons other than "not found" (offline, timeout, 429, server error): a search that saw
+// any of these must not be saved as a miss for hours
+std::atomic<int> g_httpFail{0};
+
 std::string Http(const std::wstring& url, const HttpOpt& o) {
     if (o.retryAfter) *o.retryAfter = 0;
     if (o.status) *o.status = 0;
@@ -92,7 +105,9 @@ std::string Http(const std::wstring& url, const HttpOpt& o) {
         WinHttpSetTimeouts(r, o.timeoutMs, o.timeoutMs, o.timeoutMs, o.timeoutMs);
         std::wstring hdr = o.browser ? L"Accept: application/json, text/javascript, */*\r\nAccept-Language: en-US,en;q=0.9\r\n" : L"Accept: application/json\r\n";
         if (o.referer) hdr += std::wstring(L"Referer: ") + o.referer + L"\r\n";
-        if (WinHttpSendRequest(r, hdr.c_str(), (DWORD)-1, nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr)) {
+        bool sent = WinHttpSendRequest(r, hdr.c_str(), (DWORD)-1, nullptr, 0, 0, 0) && WinHttpReceiveResponse(r, nullptr);
+        if (!sent && !o.head && !g_shuttingDown) g_httpFail++;
+        if (sent) {
             { std::lock_guard<std::mutex> l(g_hostMu); g_hostUsed[hostName + (o.browser ? L"#b" : L"")] = NowSeconds(); }
             if (o.localPort) {
                 WINHTTP_CONNECTION_INFO ci{}; DWORD cs = sizeof ci; ci.cbSize = sizeof ci;
@@ -102,10 +117,21 @@ std::string Http(const std::wstring& url, const HttpOpt& o) {
             DWORD status = 0, sz = sizeof status;
             WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
             if (o.status) *o.status = status;
+            if (!o.head && (status == 429 || status >= 500)) g_httpFail++;
             if (status != 200 && !o.head && getenv("OVERCAST_LYRICS_DEBUG")) LOG("http %lu %s", status, Narrow(url).c_str());
             if (status == 429 && o.retryAfter) {
                 wchar_t ra[64]; DWORD rs = sizeof ra;
-                *o.retryAfter = WinHttpQueryHeaders(r, WINHTTP_QUERY_RETRY_AFTER, nullptr, ra, &rs, nullptr) ? std::clamp(_wtof(ra), 2.0, 120.0) : 10.0;
+                double wait = 10.0;
+                if (WinHttpQueryHeaders(r, WINHTTP_QUERY_RETRY_AFTER, nullptr, ra, &rs, nullptr)) {
+                    SYSTEMTIME st{};
+                    if (iswdigit(ra[0])) wait = _wtof(ra);   // seconds
+                    else if (WinHttpTimeToSystemTime(ra, &st)) {   // or an HTTP date
+                        FILETIME ft, nowFt; SystemTimeToFileTime(&st, &ft); GetSystemTimeAsFileTime(&nowFt);
+                        auto u = [](FILETIME f) { return ((unsigned long long)f.dwHighDateTime << 32) | f.dwLowDateTime; };
+                        wait = ((double)u(ft) - (double)u(nowFt)) / 1e7;
+                    }
+                }
+                *o.retryAfter = std::clamp(wait, 2.0, 300.0);
             }
             if (status == 200 && !o.head) {
                 DWORD avail = 0;
@@ -230,8 +256,11 @@ std::wstring NormRaw(const std::wstring& s) {
         if ((ch >= 0x300 && ch <= 0x36F) || ch == 0xFEFF) continue;   // combining accents & BOM
         if (ch == L'ß') { o += L"ss"; continue; }
         if (ch == L'\'' || ch == L'’' || ch == L'ʼ' || ch == L'.') continue;   // "don't" == "dont", "fred again.." == "fred again"
-        if (IsUniAlnum(ch) || ch > 0x2E7F) o += ch;
-        else if (!o.empty() && o.back() != L' ') o += L' ';
+        if (IsUniAlnum(ch) || ch > 0x2E7F) { o += ch; continue; }
+        // Thai, Devanagari, Arabic ... vowel signs and marks belong to their word (not a word break)
+        WORD t3 = 0;
+        if (ch > 0x36F && GetStringTypeW(CT_CTYPE3, &ch, 1, &t3) && (t3 & (C3_NONSPACING | C3_VOWELMARK | C3_DIACRITIC))) { o += ch; continue; }
+        if (!o.empty() && o.back() != L' ') o += L' ';
     }
     return Trim(o);
 }
@@ -390,6 +419,16 @@ std::pair<std::wstring, std::wstring> FixMeta(const std::wstring& title, const s
     } else if (std::regex_match(t, q, dashed)) {
         std::wstring L = Trim(q[1].str()), R = Trim(q[2].str());
         bool rIsEdition = std::regex_search(R, editionRight);
+        // "Artist - Song - Slowed / 2011 Remaster / Live": the edition is only the last part; the middle is the song
+        if (rIsEdition) {
+            static const std::wregex lastDash(L"^(.+?)\\s+[-–—]\\s+([^-–—]+)$");
+            std::wsmatch m2;
+            if (std::regex_match(R, m2, lastDash) && std::regex_search(m2[2].first, m2[2].second, editionRight) &&
+                !std::regex_search(m2[1].first, m2[1].second, editionRight)) {
+                R = Trim(m2[1].str());
+                rIsEdition = false;
+            }
+        }
         if (!rIsEdition) {
             if (chan || a.empty() || Sim(L, a) >= 0.8) { if (chan || a.empty()) a = L; t = R; }
             else if (Sim(R, a) >= 0.8) t = L;
@@ -436,6 +475,10 @@ std::vector<Raw> ParseLrc(const std::wstring& txt0) {
         std::vector<double> wt;
         if (body.find(L'<') != std::wstring::npos && std::regex_search(body, hasW)) {
             std::wstring words;
+            // words before the first <mm:ss> tag start with the line ("[00:12.00] I <00:12.40> love <...> you")
+            size_t firstTag = body.find(L'<');
+            if (firstTag != std::wstring::npos && firstTag > 0)
+                for (auto& w : Tokenize(body.substr(0, firstTag))) { if (!words.empty()) words += L' '; words += w; wt.push_back(times[0]); }
             for (std::wsregex_iterator it(body.begin(), body.end(), wtag), end; it != end; ++it) {
                 double t = std::max(0.0, _wtof((*it)[1].str().c_str()) * 60 + _wtof((*it)[2].str().c_str()) - offsetSec);
                 std::wstring piece = (*it)[3].str();
@@ -736,6 +779,9 @@ struct Cand {
     std::vector<Raw> raw;
     double lastT = 0;
     bool even = false;              // machine-even line spacing: an auto-generated decoy
+    double flaw = 0;                // signs of a sloppy entry: stacked or zero timestamps, words split evenly by a machine
+    double wordFrac = 0;            // lines that carry word timing
+    std::vector<std::pair<std::wstring, double>> sig;   // first lines (normalised) and their times: compared across sources
 };
 using CandP = std::shared_ptr<Cand>;
 
@@ -764,7 +810,8 @@ double DurTerm(double qd, double cd, bool video) {
     double d = std::fabs(cd - qd);
     // Only true music videos get long intro/skit/outro leniency
     bool mv = video && qd > cd && qd - cd < 100;
-    return d < 2 ? 1.5 : d < 5 ? 0.8 : d < 15 ? 0 : mv ? -0.3 : -1.5;
+    // steps for the verdict, plus a gentle slope so 0.4 s beats 1.8 s between two otherwise equal entries
+    return (d < 2 ? 1.5 : d < 5 ? 0.8 : d < 15 ? 0 : mv ? -0.3 : -1.5) - std::min(d, 15.0) * 0.02;
 }
 
 double ScoreOne(const Cand& c, const std::wstring& qt, const std::wstring& qa, const std::wstring& qaFull, const std::wstring& nraw, double dur, bool video) {
@@ -791,6 +838,8 @@ double VerTerm(const Cand& c, const Job& j, double baseScore) {
     bool identityOk = baseScore >= 2.4;   // positive version bonuses cannot rescue a wrong song
     if (c.ver.speed) t += c.ver.speed == j.ver.speed ? (identityOk ? 0.8 : 0.0) : -2.5;
     if (c.ver.arr) t += (c.ver.arr & j.ver.arr) ? (identityOk ? 0.8 : 0.0) : -1.2;
+    // "Song (Instrumental)" / karaoke track: a vocal entry for the original must never be shown over it
+    if ((j.ver.arr & ArrInst) && !(c.ver.arr & ArrInst) && !c.instrumental) t -= 4.0;
     // Penalise karaoke / tribute / cover-band artists unless the user explicitly asked for a cover or karaoke
     if (!(j.ver.arr & (ArrCover | ArrInst)) && IsKaraokeOrTributeArtist(c.artist)) t -= 2.5;
     // Album tie-breaker when both sides report an album
@@ -822,6 +871,43 @@ void Prep(Cand& c, const Job& j) {
         }
     }
     c.word = std::any_of(c.raw.begin(), c.raw.end(), [](const Raw& r) { return !r.wt.empty(); });
+    // timing quality
+    {
+        int n = 0, dup = 0, zero = 0, back = 0, wl = 0;
+        double prev = -1;
+        std::vector<double> cvs;
+        c.sig.clear();
+        for (auto& r : c.raw) {
+            if (r.text.empty()) continue;
+            n++;
+            if (prev >= 0 && std::fabs(r.t - prev) < 0.01) dup++;
+            if (prev >= 0 && r.t < prev - 0.01) back++;
+            if (r.t < 0.5) zero++;
+            prev = r.t;
+            if (!r.wt.empty()) wl++;
+            if (r.wt.size() >= 4) {
+                // a person (or a good aligner) gives words uneven lengths; a machine that split the line evenly does not
+                double mu = 0, var = 0;
+                for (size_t k = 1; k < r.wt.size(); k++) mu += r.wt[k] - r.wt[k - 1];
+                mu /= (r.wt.size() - 1);
+                for (size_t k = 1; k < r.wt.size(); k++) { double g = r.wt[k] - r.wt[k - 1] - mu; var += g * g; }
+                if (mu > 0) cvs.push_back(std::sqrt(var / (r.wt.size() - 1)) / mu);
+            }
+            if (c.sig.size() < 40) { auto nt = Norm(r.text); if (nt.size() >= 4) c.sig.push_back({nt, r.t}); }
+        }
+        c.wordFrac = n ? (double)wl / n : 0;
+        c.flaw = 0;
+        if (n >= 6) {
+            c.flaw += std::max(0.0, (double)dup / n - 0.1) * 4.0;   // a few stacked lines are duets; many are a broken file
+            c.flaw += std::max(0.0, (double)back / n - 0.05) * 6.0;
+            if (zero >= 3) c.flaw += 1.5;                           // plain text stamped [00:00.00]
+        }
+        if (cvs.size() >= 6) {
+            std::nth_element(cvs.begin(), cvs.begin() + cvs.size() / 2, cvs.end());
+            if (cvs[cvs.size() / 2] < 0.04) { c.word = false; c.flaw += 0.3; }   // evenly split words: really only line timing
+        }
+        if (c.word && c.wordFrac < 0.5) c.flaw += 0.2;                        // word timing on a few lines only
+    }
     std::vector<double> ts;
     for (auto& r : c.raw) if (!r.text.empty()) { ts.push_back(r.t); if (ts.size() >= 400) break; }
     c.lastT = ts.empty() ? 0 : *std::max_element(ts.begin(), ts.end());
@@ -836,7 +922,7 @@ void Prep(Cand& c, const Job& j) {
 
 double Penalty(const Cand& c, double dur) {
     if (c.raw.size() < 4) return 0;
-    double p = (dur > 0 && c.lastT > dur + 3 ? 2.0 : 0.0) + (c.even ? 2.5 : 0.0);
+    double p = (dur > 0 && c.lastT > dur + 3 ? 2.0 : 0.0) + (c.even ? 2.5 : 0.0) + std::min(c.flaw, 3.0);
     // Truncated / 30-second preview LRC (very few lines ending before 45% of a normal-length song)
     if (dur > 60 && c.lastT > 0 && c.lastT < dur * 0.45 && c.raw.size() < 15) p += 2.5;
     return p;
@@ -855,7 +941,19 @@ void AddCand(Job& j, Cand c) {
     // could it pass at all, even with a perfect duration? if not, skip the parsing
     if (Score(c, j, 0) + 1.5 <= Threshold(j)) return;
     Prep(c, j);
-    if (c.raw.size() <= 2) return;
+    if (c.raw.size() <= 2) {
+        // NetEase / QQ mark a track without words with one notice line ("纯音乐，请欣赏"): an instrumental verdict
+        static const std::wregex instNote(L"纯音乐|此歌曲为没有填词|没有填词|instrumental", std::regex::icase);
+        if (c.raw.empty() && std::regex_search(c.lrc, instNote)) {
+            Cand ic = std::move(c);
+            ic.instrumental = true; ic.lrc.clear(); ic.raw.clear();
+            std::lock_guard<std::mutex> l(j.mu);
+            j.plains.push_back(std::make_shared<Cand>(std::move(ic)));
+            j.changes++;
+            j.cv.notify_all();
+        }
+        return;
+    }
     std::lock_guard<std::mutex> l(j.mu);
     j.cands.push_back(std::make_shared<Cand>(std::move(c)));
     j.changes++;
@@ -1585,7 +1683,7 @@ double SpeedRatio(const Job& j, const Cand& c, double dur) {
     if (j.ver.arr || j.na.empty() || c.even || r > 0.92 || r < 0.65) return 0;
     if (c.lastT <= dur + 3) return 0;   // the original's last line would not even fit the track: its timing is provably wrong
     double f = 1 / r;                   // canonical speed-up rates (x1.1..x1.5) OR semitone pitch-shift ratios 2^(k/12) within 1.2 %
-    static const double rates[] = {1.05946, 1.10, 1.12246, 1.15, 1.18921, 1.20, 1.25, 1.25992, 1.30, 1.33484, 1.35, 1.40, 1.41421, 1.50};
+    static const double rates[] = {1.10, 1.12246, 1.15, 1.18921, 1.20, 1.25, 1.25992, 1.30, 1.33484, 1.35, 1.40, 1.41421, 1.50};
     if (std::none_of(std::begin(rates), std::end(rates), [&](double x) { return std::fabs(f / x - 1) <= 0.012; })) return 0;
     return SimN(c.nt, j.nt) >= 1 && SimN(c.na, j.na) >= 0.8 ? r : 0;
 }
@@ -1615,11 +1713,43 @@ std::vector<Pick> Rank(Job& j, double dur) {
         for (auto& p : out) votes[p.c->na]++;
         for (auto& p : out) p.rank += 0.25 * std::min(votes[p.c->na] - 1, 4);
     }
+    // Consensus: two sources whose shared lines start at the same times (within 0.4 s) back each other up; an entry whose
+    // timing disagrees with two that agree is probably shifted (an intro cut, a different master) and drops back.
+    {
+        size_t n = out.size();
+        std::vector<int> agree(n, 0), disagree(n, 0);
+        auto compare = [](const Cand& a, const Cand& b) -> int {   // 1 agree, -1 disagree, 0 too little in common
+            std::vector<double> dts;
+            for (auto& [t, at] : a.sig)
+                for (auto& [u, bt] : b.sig) if (t == u) { dts.push_back(bt - at); break; }
+            if (dts.size() < 6) return 0;
+            std::vector<double> sd = dts;
+            std::nth_element(sd.begin(), sd.begin() + sd.size() / 2, sd.end());
+            double med = sd[sd.size() / 2];
+            size_t close = std::count_if(dts.begin(), dts.end(), [&](double d) { return std::fabs(d - med) < 0.4; });
+            if (std::fabs(med) < 0.4 && close >= dts.size() * 0.7) return 1;
+            return std::fabs(med) > 1.0 ? -1 : 0;
+        };
+        for (size_t i = 0; i < n; i++)
+            for (size_t k = i + 1; k < n; k++) {
+                if (out[i].tier != 0 || out[k].tier != 0) continue;
+                int v = compare(*out[i].c, *out[k].c);
+                if (v > 0) { agree[i]++; agree[k]++; }
+                else if (v < 0) { disagree[i]++; disagree[k]++; }
+            }
+        int maxAgree = n ? *std::max_element(agree.begin(), agree.end()) : 0;
+        for (size_t i = 0; i < n; i++) {
+            if (out[i].tier != 0) continue;
+            out[i].rank += 0.2 * std::min(agree[i], 3);
+            if (agree[i] == 0 && disagree[i] >= 2 && maxAgree >= 1) out[i].rank -= 0.8;
+        }
+    }
     // Smooth ranking: word-synced clean tier-0 gets a modest +0.35 bonus (no 0.5-point cliff!)
     std::stable_sort(out.begin(), out.end(), [](const Pick& a, const Pick& b) {
         if (a.tier != b.tier) return a.tier < b.tier;
-        double ra = a.rank + (a.c->word && a.tier == 0 ? 0.35 : 0.0);
-        double rb = b.rank + (b.c->word && b.tier == 0 ? 0.35 : 0.0);
+        // the word bonus grows with how many lines actually carry word timing
+        double ra = a.rank + (a.c->word && a.tier == 0 ? 0.15 + 0.3 * a.c->wordFrac : 0.0);
+        double rb = b.rank + (b.c->word && b.tier == 0 ? 0.15 + 0.3 * b.c->wordFrac : 0.0);
         if (std::fabs(ra - rb) > 0.05) return ra > rb;
         if (a.c->word != b.c->word) return a.c->word;
         return a.c->prio < b.c->prio;
@@ -1650,6 +1780,7 @@ void Fetch(std::shared_ptr<Job> job) {
     auto setStatus = [&](const std::wstring& s) { std::lock_guard<std::mutex> l(g_mu); if (g_reqTrack == track) g_status = s; };
     auto current = [&] { std::lock_guard<std::mutex> l(g_mu); return g_reqTrack == track; };
     std::wstring key = Norm(MainArtist(j.artist)) + L"|" + Norm(Clean(j.title));
+    const int failAtStart = g_httpFail.load();
     // an altered version must not share its entry with the original (see kSourceSet)
     if (j.ver.speed || j.ver.arr) key += L"|v" + std::to_wstring(j.ver.speed) + L"." + std::to_wstring(j.ver.arr);
 
@@ -1718,7 +1849,7 @@ void Fetch(std::shared_ptr<Job> job) {
     auto launch = [&](const wchar_t* name, std::function<void(Job&)> fn) {
         std::wstring nm = name;
         { std::lock_guard<std::mutex> l(j.mu); j.running++; j.runningBy[nm]++; }
-        std::thread([job, fn, nm] {
+        std::thread([job, fn, nm, ref = std::make_shared<WorkerRef>()] {
             try { fn(*job); } catch (...) {}
             std::lock_guard<std::mutex> l(job->mu);
             job->running--; job->runningBy[nm]--; job->changes++;
@@ -1888,7 +2019,9 @@ void Fetch(std::shared_ptr<Job> job) {
     } else {
         if (verdict) setStatus(L"no synced lyrics");
         else Publish(track, Lyrics{}, L"no synced lyrics");
-        CacheWrite(key, L"!none|" + std::to_wstring((long long)time(nullptr)) + L"|" + kSourceSet + L"|" + NoBar(key), L"");
+        // a miss is only remembered when every source really answered; offline or rate-limited: try again next time
+        if (g_httpFail.load() == failAtStart) CacheWrite(key, L"!none|" + std::to_wstring((long long)time(nullptr)) + L"|" + kSourceSet + L"|" + NoBar(key), L"");
+        else LOG("lyrics: not saving the miss (%d failed requests during the search)", g_httpFail.load() - failAtStart);
     }
 }
 
@@ -1922,8 +2055,10 @@ std::wstring HostKey(const WarmHost& h) {
 }
 
 void Touch(WarmHost& h) {
-    if (g_shuttingDown || h.busy.exchange(true)) return;
-    std::thread([&h] {
+    if (g_shuttingDown) return;
+    if (wcsstr(h.url, L"lrclib") && NowSeconds() < g_lrclibPauseUntil) return;   // it asked us to back off
+    if (h.busy.exchange(true)) return;
+    std::thread([&h, ref = std::make_shared<WorkerRef>()] {
         HttpOpt o; o.head = true; o.browser = h.browser; o.timeoutMs = 5000;
         if (!g_shuttingDown) Http(h.url, o);
         h.busy = false;
@@ -1962,11 +2097,16 @@ std::vector<std::wstring> Tokenize(const std::wstring& text) {
     // CJK has no spaces: group characters in twos so a line isn't 30 one-character units
     std::vector<std::wstring> out;
     std::wstring cur;
+    bool curCjk = false;
     for (wchar_t c : text) {
         if (IsUniSpace(c)) { if (!cur.empty()) { out.push_back(cur); cur.clear(); } continue; }
         if (iswpunct(c) && !cur.empty()) { cur += c; continue; }
+        // a Latin word next to CJK ("사랑해baby", "我爱you") stays whole and separate: flush where the script changes
+        bool k = IsCJK(c);
+        if (!cur.empty() && k != curCjk) { out.push_back(cur); cur.clear(); }
+        curCjk = k;
         cur += c;
-        if (IsCJK(c) && cur.size() >= 2) { out.push_back(cur); cur.clear(); }
+        if (k && cur.size() >= 2) { out.push_back(cur); cur.clear(); }
     }
     if (!cur.empty()) out.push_back(cur);
     return out;
@@ -2011,7 +2151,7 @@ void Request(uint32_t trackId, const std::wstring& title, const std::wstring& ar
         g_ready = false;
         g_status = L"";
     }
-    std::thread(Fetch, job).detach();
+    std::thread([job, ref = std::make_shared<WorkerRef>()] { Fetch(job); }).detach();
 }
 
 void SetDuration(uint32_t trackId, double duration) {
@@ -2050,7 +2190,11 @@ void Stop() {
     g_warmCv.notify_all();
     if (g_warmThread.joinable()) g_warmThread.join();
     g_started = false;
-    CloseSessions();
+    // let running requests finish (they all carry timeouts and check g_shuttingDown); if some are still stuck,
+    // leave the sessions open rather than closing handles under them: the process is exiting anyway
+    std::unique_lock<std::mutex> l(g_workMu);
+    if (g_workCv.wait_for(l, std::chrono::milliseconds(1500), [] { return g_workers == 0; })) { l.unlock(); CloseSessions(); }
+    else LOG("lyrics: %d workers still running at shutdown", g_workers);
 }
 
 // How long each provider keeps an idle connection: per (host, wait) a private session makes a request, waits,

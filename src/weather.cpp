@@ -56,7 +56,7 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
         target.wind = std::clamp(target.wind * Lerp(0.4f, 1.5f, wave) + (target.wind >= 0 ? 1.0f : -1.0f) * squall * 0.35f, -1.0f, 1.0f);
         target.gusts = Clamp01(std::max(target.gusts, 0.25f + 0.7f * squall));
         target.storm = Clamp01(target.storm * Lerp(0.15f, 1.3f, squall) + squall * 0.45f * (target.snow < 0.2f ? 1.0f : 0.0f));
-        target.stormClouds = Clamp01(std::max(target.stormClouds, 0.25f + 0.7f * squall));
+        if (target.stormClouds > 0.01f) target.stormClouds = Clamp01(std::max(target.stormClouds, 0.25f + 0.7f * squall));   // clouds only where the weather has them (Thunderstorm)
         target.darkness = Clamp01(target.darkness * Lerp(0.6f, 1.35f, wave) + squall * 0.16f);
         target.sun = Clamp01(std::max(target.sun, clearing * 0.75f));
     }
@@ -111,6 +111,8 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
         } else {
             ms = analyzer::State(NowSeconds());
         }
+        static const bool noLive = TestArg(L"--no-windows", 0) > 0;   // test runs: whatever music plays must not stir the weather
+        if (noLive && !fakeMusic && !kinetic::demo::Active()) ms = MusicState{};
         have = true;
     }
     const float m = have ? eff.musicWeather * (1 - ms.silence) * (1 - 0.8f * Clamp01(eff.clarity)) : 0.0f;
@@ -129,7 +131,10 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
     const float rw = m * eff.mwRain;
     musicRain = 1 + rw * (musicLevel_ - 0.25f) * Lerp(1.0f, 2.6f, Clamp01(eff.mwRain));
     musicRain = std::clamp(musicRain, Lerp(0.85f, 0.3f, Clamp01(rw)), Lerp(1.6f, 2.4f, Clamp01(rw)));
-    musicGust_ = Approach(musicGust_, m * eff.mwWind * (musicLevel_ * 1.5f + ms.drop * 1.2f), 1.5f, fdt);
+    // a breakdown holds its breath: up to 40 % less rain and wind, so the drop after it lands harder
+    const float lull = 1 - 0.4f * Clamp01(ms.breakdown) * Clamp01(m * 1.5f);
+    musicRain *= lull;
+    musicGust_ = Approach(musicGust_, m * eff.mwWind * (musicLevel_ * 1.5f + ms.drop * 1.2f) * lull, 1.5f, fdt);
     musicFog = std::clamp(1 + m * eff.mwFog * (musicSlow_ - 0.15f) * 1.2f, 0.85f, 1.8f);
     musicVocal_ = Approach(musicVocal_, have ? ms.vocal * level : 0.0f, 6.0f, fdt);
     musicLight = 1 + m * eff.mwLight * musicVocal_ * 0.9f;                         // the sung word brightens its own light
@@ -163,7 +168,9 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
         }
     }
     if (have && ms.drops != lastDrops_) {
-        if (lastDrops_ >= 0 && eff.storm > 0.02f && eff.mwLightning > 0.01f && time > musicStrikeAfter_ && m > 0.05f) {
+        // the drop can strike even in plain rain when music lightning is turned up (not just in a thunderstorm)
+        const bool canStrike = eff.storm > 0.02f || (eff.mwLightning > 0.25f && eff.rain > 0.1f);
+        if (lastDrops_ >= 0 && canStrike && eff.mwLightning > 0.01f && time > musicStrikeAfter_ && m > 0.05f) {
             musicStrikeAt_ = time; musicStrikeStrength_ = 0.6f + 0.4f * level;
         }
         lastDrops_ = ms.drops;
@@ -218,6 +225,9 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
     float rainNowSky = Clamp01(eff.rain * musicRain);
     float wetTarget = Clamp01(rainNowSky * 2.4f + (eff.snow < 0.02f ? 0.22f : 0.0f) - eff.snow * 0.85f);
     snowWet = Approach(snowWet, wetTarget, wetTarget > snowWet ? 0.55f : 0.25f, fdt);
+    // snow can lie on the ledges: it is snowing, or it snowed recently enough that the piles have not melted yet
+    if (eff.snow > 0.01f) lastSnowAt_ = time;
+    hasSnowLedges = eff.snow > 0.01f || time - lastSnowAt_ < (rainNowSky > 0.1f ? 600.0 : 1500.0);
     rainPhase += dt * (0.45 + rainNowSky);
     hazeOff += dt * (0.011 * (std::fabs(windNow) > 0.02f ? windNow : (windNow >= 0 ? 0.15f : -0.15f)) * 2.5);
     float curFrost = Clamp01((eff.snow - 0.02f) * 4.0f) * Clamp01(0.3f + eff.fog * 2.5f);
@@ -239,6 +249,11 @@ void Sky::Update(const Settings& s, double dt, int monitorCount) {
         strike.seed = rng_.Next();
         strike.strength = 1;
         if (forced && forcedStrength_ > 0) { strike.strength = forcedStrength_; strike.distance = Lerp(0.6f, 0.1f, forcedStrength_); }
+        if (forced) {   // test runs: --strike-dist / --strike-seed pick the kind of bolt
+            static const float fd = TestArg(L"--strike-dist", -1), fs = TestArg(L"--strike-seed", -1);
+            if (fd >= 0) strike.distance = fd;
+            if (fs >= 0) strike.seed = (uint32_t)fs;
+        }
         forcedStrength_ = 0;
         if (onStrike) onStrike(strike);
         nextStrike_ = time + mean * (0.35f + rng_.F() * 1.3f);
@@ -320,8 +335,18 @@ float Sky::Flash(double now) const {
     // A real strike flickers: a main flash, then return strokes.
     uint32_t s = strike.seed;
     auto pulse = [](float t, float at, float len) { float x = (t - at) / len; return x < 0 || x > 1 ? 0.0f : std::exp(-x * 5.0f) * (1 - x); };
-    float f = pulse(t, 0.0f, 0.35f) + 0.7f * pulse(t, 0.09f + (s & 7) * 0.012f, 0.25f) +
-              0.5f * pulse(t, 0.25f + ((s >> 3) & 7) * 0.03f, 0.5f) + ((s >> 6) & 1) * 0.35f * pulse(t, 0.6f, 0.8f);
+    // the stepped leader glows faintly while it grows (45 ms), then the return stroke, then 2-5 dart-leader restrikes
+    // down the same channel 40-130 ms apart, each a little weaker (the order the shader draws them in, too)
+    const float lead = 0.045f;
+    float f = t < lead ? 0.05f * (t / lead) : 0;
+    f += pulse(t, lead, 0.32f);
+    int n = 2 + (int)((s >> 4) % 4);
+    float at = lead, amp = 1;
+    for (int i = 0; i < n; i++) {
+        at += 0.04f + ((s >> (8 + i * 3)) & 7) * 0.013f;
+        amp *= 0.62f + ((s >> (20 + i)) & 1) * 0.18f;
+        f += amp * pulse(t, at, 0.2f);
+    }
     float closeness = 1.0f - strike.distance * 0.75f;
     return f * closeness * strike.strength * eff.lightning * Lerp(1.0f, 0.45f, eff.clarity);
 }
@@ -330,6 +355,7 @@ float Sky::Flash(double now) const {
 
 bool Weather::Init(int width, int height, RECT mon, RECT work, float dpiScale, int idx) {
     w_ = width; h_ = height; monitorRect = mon; workRect = work; dpi_ = dpiScale; index = idx;
+    sunOccTex_.Reset(); sunOccSrv_.Reset(); sunOccRtv_.Reset(); sunOccW_ = sunOccH_ = 0;
     rng_.s = 0x1234567u + idx * 7919u;
     cols_ = (width + 1) / 2;
     qw_ = std::max(1, width / 4); qh_ = std::max(1, height / 4);
@@ -348,6 +374,16 @@ bool Weather::Init(int width, int height, RECT mon, RECT work, float dpiScale, i
         std::vector<GpuParticle> hinit(kMaxHail);
         for (auto& p : hinit) { p.p[1] = -100000; p.v[2] = -1; }
         if (!MakeStructured(sizeof(GpuParticle), kMaxHail, true, hailBuf_, &hailSrv_, &hailUav_, hinit.data())) return false;
+        if (!MakeStructured(sizeof(GpuParticle), kMaxLeaves, true, leafBuf_, &leafSrv_, &leafUav_, hinit.data())) return false;
+        if (!MakeConstant(16, leafCb_)) return false;
+        // the stirred air (FluidWind), uploaded each frame it moves; particles read it on top of the global wind
+        fluid_.Resize(w_, h_);
+        D3D11_TEXTURE2D_DESC fd{};
+        fd.Width = FluidWind::W; fd.Height = FluidWind::H; fd.MipLevels = 1; fd.ArraySize = 1; fd.Format = DXGI_FORMAT_R32G32_FLOAT;
+        fd.SampleDesc.Count = 1; fd.Usage = D3D11_USAGE_DYNAMIC; fd.BindFlags = D3D11_BIND_SHADER_RESOURCE; fd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        std::vector<float> zeros(FluidWind::W * FluidWind::H * 2, 0.0f);
+        D3D11_SUBRESOURCE_DATA zd{zeros.data(), FluidWind::W * 8, 0};
+        if (FAILED(g_gpu.device->CreateTexture2D(&fd, &zd, &fluidTex_)) || FAILED(g_gpu.device->CreateShaderResourceView(fluidTex_.Get(), nullptr, &fluidSrv_))) return false;
         if (!MakeConstant(sizeof(SkyCB), skyCb_)) return false;
     }
     std::vector<uint32_t> zeros((size_t)kMaxSlots * cols_, 0);
@@ -420,33 +456,166 @@ bool Weather::FxInit() {
     return true;
 }
 
-static void BoltRecurse(std::vector<GpuSegment>& out, Rng& rng, float ax, float ay, float bx, float by, float width, float glow, int depth) {
-    if (out.size() >= (size_t)kMaxBolt - 1) return;
-    float len = std::hypot(bx - ax, by - ay);
-    if (depth == 0 || len < 6) { out.push_back({ax, ay, bx, by, width, glow, 0, 0}); return; }
-    float mx = (ax + bx) * 0.5f + rng.Range(-0.5f, 0.5f) * len * 0.35f;
-    float my = (ay + by) * 0.5f + rng.Range(-0.5f, 0.5f) * len * 0.08f;
-    BoltRecurse(out, rng, ax, ay, mx, my, width, glow, depth - 1);
-    BoltRecurse(out, rng, mx, my, bx, by, width, glow, depth - 1);
-    if (depth >= 3 && rng.F() < 0.32f) {
-        float ang = std::atan2(by - ay, bx - ax) + rng.Range(-0.9f, 0.9f);
-        float bl = len * rng.Range(0.4f, 0.9f);
-        BoltRecurse(out, rng, mx, my, mx + std::cos(ang) * bl, my + std::sin(ang) * bl, width * 0.55f, glow * 0.6f, depth - 2);
+// ---- lightning: a stepped-leader race
+// Several leader tips step down from the cloud in 30-60 px jumps, each at a random angle off its course, now and then
+// forking. They race: the first tip to reach the ground (or a window's top edge) wins, its path back to the cloud
+// becomes the bright main channel, and every other fork is frozen where it was at that instant. Each node keeps its
+// arrival time, so the shader can grow the dim leader over kBoltLead seconds before the return stroke.
+// pad0 = arrival time at b, pad1 = arrival time at a + flags * 10 (1 main channel, 2 inside the cloud, 4 spark)
+namespace {
+constexpr float kBoltLead = 0.045f;   // mirrors kLead in lightning.hlsl
+struct LNode { float x, y, t, w; int parent; bool main; };
+struct LTip { int node; float dir, speed; int life; int level; };
+float Gauss(Rng& r) { float u = std::max(r.F(), 1e-6f), v = r.F(); return std::sqrt(-2 * std::log(u)) * std::cos(6.2831853f * v); }
+
+struct RaceGoal {
+    float x, y;            // where the channel heads for
+    bool horizontal;       // cloud-to-cloud / in-cloud: reaching x ends it; else reaching y does
+    float bandLo, bandHi;  // in-cloud: tips stay between these heights
+};
+
+// Returns the winning node (or the one that got furthest).
+int LeaderRace(std::vector<LNode>& nodes, Rng& r, float x0, float y0, const RaceGoal& g, float step, float sigma, float pBranch,
+               float width, int startTips, float w, float h) {
+    nodes.clear();
+    nodes.push_back({x0, y0, 0, width, -1, false});
+    std::vector<LTip> tips;
+    float course = std::atan2(g.y - y0, g.x - x0);
+    for (int i = 0; i < startTips; i++) tips.push_back({0, course + Gauss(r) * 0.25f, r.Range(0.8f, 1.2f), 1 << 30, 0});
+    int winner = -1, best = 0;
+    float bestProg = -1e9f;
+    for (int it = 0; it < 900 && !tips.empty() && winner < 0 && nodes.size() < 700; it++) {
+        // the tip that is furthest behind in time moves next: a race in time, not in steps
+        size_t k = 0;
+        for (size_t j = 1; j < tips.size(); j++) if (nodes[tips[j].node].t < nodes[tips[k].node].t) k = j;
+        LTip tp = tips[k];
+        const LNode& from = nodes[tp.node];
+        float toGoal = std::atan2(g.y - from.y, g.x - from.x);
+        // steer gently toward the goal (forks less), then step at a random angle off the course
+        float dd = std::remainder(toGoal - tp.dir, 6.2831853f);
+        tp.dir += dd * (tp.level == 0 ? 0.18f : 0.04f);
+        float ang = tp.dir + Gauss(r) * sigma;
+        float L = step * r.Range(0.6f, 1.2f) * (tp.level ? 0.8f : 1.0f);
+        LNode n{from.x + std::cos(ang) * L, from.y + std::sin(ang) * L, from.t + L / (tp.speed * r.Range(0.7f, 1.3f)), from.w, tp.node, false};
+        if (g.horizontal) n.y = std::clamp(n.y, g.bandLo, g.bandHi);
+        nodes.push_back(n);
+        int ni = (int)nodes.size() - 1;
+        tips[k].node = ni; tips[k].dir = tp.dir;
+        float prog = g.horizontal ? -std::abs(g.x - n.x) : n.y;
+        if (prog > bestProg) { bestProg = prog; best = ni; }
+        bool reached = g.horizontal ? std::abs(g.x - n.x) < L * 0.6f : n.y >= g.y;
+        if (reached) {
+            if (!g.horizontal) { nodes[ni].y = g.y; if (std::abs(n.x - g.x) < step * 1.5f) nodes[ni].x = g.x; }
+            winner = ni;
+            break;
+        }
+        bool gone = n.x < -60 || n.x > w + 60 || n.y < -80 || n.y > h + 40 || --tips[k].life <= 0;
+        if (gone) { tips.erase(tips.begin() + k); continue; }
+        if (r.F() < pBranch && tips.size() < 14) {
+            float side = r.F() < 0.5f ? -1.0f : 1.0f;
+            int lv = tp.level + 1;
+            nodes[ni].w = from.w;
+            tips.push_back({ni, tp.dir + side * r.Range(0.35f, 0.95f), tp.speed * r.Range(0.75f, 1.05f), (int)r.Range(3, 13) / lv + 2, lv});
+        }
     }
+    return winner >= 0 ? winner : best;
+}
+
+// Node list -> segments, with a little fractal wiggle inside each step (two midpoints displaced across the step).
+void EmitSegments(std::vector<GpuSegment>& out, Rng& r, const std::vector<LNode>& nodes, const std::vector<int>& level,
+                  float tEnd, float tScale, float width, float glow, float extraFlags, float dpi) {
+    for (size_t i = 1; i < nodes.size() && out.size() < (size_t)kMaxBolt - 1; i++) {
+        const LNode& b = nodes[i];
+        const LNode& a = nodes[b.parent];
+        if (b.t > tEnd + 1e-6f) continue;   // still on its way when the main stroke struck: never seen
+        float ta = a.t * tScale, tb = b.t * tScale;
+        bool main = b.main;
+        int lv = level[i];
+        float wd = width * (main ? 1.0f : std::pow(0.58f, (float)std::max(lv, 1))) * (main ? 1.0f : 0.8f);
+        float gl = glow * (main ? 1.0f : std::pow(0.7f, (float)std::max(lv, 1)));
+        float flags = (main ? 1.0f : 0.0f) + extraFlags;
+        float dx = b.x - a.x, dy = b.y - a.y, L = std::hypot(dx, dy);
+        float px = -dy / std::max(L, 1e-3f), py = dx / std::max(L, 1e-3f);
+        float m1 = Gauss(r) * 0.09f * L, m2 = Gauss(r) * 0.09f * L;
+        float xs[4] = {a.x, a.x + dx / 3 + px * m1, a.x + dx * 2 / 3 + px * m2, b.x};
+        float ys[4] = {a.y, a.y + dy / 3 + py * m1, a.y + dy * 2 / 3 + py * m2, b.y};
+        for (int k = 0; k < 3; k++) {
+            float t0 = ta + (tb - ta) * k / 3.0f, t1 = ta + (tb - ta) * (k + 1) / 3.0f;
+            out.push_back({xs[k], ys[k], xs[k + 1], ys[k + 1], std::max(wd, 0.35f * dpi), gl, t1, t0 + flags * 10.0f});
+        }
+    }
+}
 }
 
 void Weather::BuildBolt() {
     bolt_.clear();
     const Strike& s = g_sky.strike;
-    if (s.monitor != index || s.distance > 0.7f) return;
+    if (s.monitor != index) return;
     Rng r; r.s = s.seed | 1;
-    float x0 = s.x * w_, x1 = x0 + r.Range(-0.25f, 0.25f) * w_;
-    float y1 = h_ * r.Range(0.55f, 1.0f);
-    float width = Lerp(2.6f, 1.0f, s.distance) * dpi_;
-    BoltRecurse(bolt_, r, x0, -20, x1, y1, width, 1.0f, 9);
-    // the light comes from the whole channel; shadows point away from its weighted middle
+    std::vector<LNode> nodes;
+    float x0 = s.x * w_;
+    float dist = s.distance;
+    const float step = 44.0f * dpi_ * Lerp(1.0f, 0.6f, dist);
+    if (dist > 0.7f) {
+        // dist away: the bolt stays inside the cloud. Spider lightning crawls sideways along the cloud base and lights it
+        // from within; one in three is a cloud-to-cloud channel that shows as a dim, bright-edged arc.
+        bool c2c = (s.seed >> 9) % 3 == 0;
+        float y0 = h_ * r.Range(0.04f, 0.16f);
+        float dir = r.F() < 0.5f ? -1.0f : 1.0f;
+        float xT = std::clamp(x0 + dir * w_ * r.Range(0.25f, 0.5f), 0.05f * w_, 0.95f * w_);
+        RaceGoal g{xT, y0 + h_ * r.Range(-0.03f, 0.06f), true, h_ * 0.02f, h_ * (c2c ? 0.3f : 0.24f)};
+        int win = LeaderRace(nodes, r, x0, y0, g, step * 0.9f, c2c ? 0.30f : 0.45f, c2c ? 0.09f : 0.22f, 1.0f, c2c ? 1 : 3, (float)w_, (float)h_);
+        for (int i = win; i >= 0; i = nodes[i].parent) nodes[i].main = c2c;
+        std::vector<int> level(nodes.size(), 0);
+        for (size_t i = 1; i < nodes.size(); i++) level[i] = nodes[i].main ? 0 : (nodes[nodes[i].parent].main ? 1 : level[nodes[i].parent] + (i % 3 == 0));
+        float tEnd = nodes[win].t, tScale = kBoltLead * 1.8f / std::max(tEnd, 1e-4f);   // in-cloud leaders crawl a little slower
+        EmitSegments(bolt_, r, nodes, level, tEnd, tScale, Lerp(1.6f, 1.0f, (dist - 0.7f) / 0.3f) * dpi_, c2c ? 0.75f : 0.55f, 2.0f, dpi_);
+    } else {
+        // to the ground (an invisible horizon low on the screen), or now and then onto the top edge of a real window
+        float x1 = x0 + r.Range(-0.18f, 0.18f) * w_;
+        float y1 = h_ * r.Range(0.62f, 1.0f);
+        bool ledge = false;
+        if (dist < 0.45f && r.F() < 0.4f) {
+            const GpuSpan* bestSp = nullptr; float bestD = 1e9f;
+            for (auto& sp : spans_) {
+                if (sp.slot == 0 || sp.slot >= 56 || sp.y < h_ * 0.3f || sp.y > h_ * 0.95f || sp.x1 - sp.x0 < 120 * dpi_) continue;
+                float cx = std::clamp(x0, sp.x0 + 30 * dpi_, sp.x1 - 30 * dpi_), d = std::abs(cx - x0) + std::abs(sp.y - h_ * 0.6f) * 0.3f;
+                if (d < bestD && d < w_ * 0.3f) { bestD = d; bestSp = &sp; }
+            }
+            if (bestSp) { x1 = std::clamp(x0 + r.Range(-0.1f, 0.1f) * w_, bestSp->x0 + 30 * dpi_, bestSp->x1 - 30 * dpi_); y1 = bestSp->y; ledge = true; }
+        }
+        RaceGoal g{x1, y1, false, 0, 0};
+        int win = LeaderRace(nodes, r, x0, -20.0f, g, step, 0.28f, Lerp(0.14f, 0.09f, dist), 1.0f, 3, (float)w_, (float)h_);
+        for (int i = win; i >= 0; i = nodes[i].parent) nodes[i].main = true;
+        std::vector<int> level(nodes.size(), 0);
+        for (size_t i = 1; i < nodes.size(); i++) {
+            if (nodes[i].main) continue;
+            int p = nodes[i].parent;
+            level[i] = nodes[p].main ? 1 : level[p];
+            // a fork of a fork is thinner again
+            if (!nodes[p].main && p > 0 && nodes[nodes[p].parent].main == false && (i ^ s.seed) % 5 == 0) level[i]++;
+        }
+        float tEnd = nodes[win].t, tScale = kBoltLead / std::max(tEnd, 1e-4f);
+        float width = Lerp(2.8f, 1.1f, dist / 0.7f) * dpi_;
+        // middle distance: the cloud base hides the top of the channel (dimmed in the shader by height)
+        EmitSegments(bolt_, r, nodes, level, tEnd, tScale, width, Lerp(1.0f, 0.75f, dist / 0.7f), dist > 0.35f ? 8.0f : 0.0f, dpi_);
+        if (ledge && bolt_.size() + 14 < (size_t)kMaxBolt) {
+            // sparks fly where it hits the window edge
+            float hx = nodes[win].x, hy = nodes[win].y;
+            for (int k = 0; k < 12; k++) {
+                float ang = -3.14159f * r.Range(0.05f, 0.95f);
+                float L = r.Range(14, 46) * dpi_;
+                bolt_.push_back({hx, hy, hx + std::cos(ang) * L, hy + std::sin(ang) * L, 0.9f * dpi_, r.Range(0.6f, 1.0f), kBoltLead, kBoltLead + 40.0f});
+            }
+        }
+    }
+    // the light comes from the bright channel; shadows point away from its weighted middle
     double sx = 0, sy = 0, sw = 0;
-    for (auto& g : bolt_) { double wgt = g.width * g.glow * std::hypot(g.bx - g.ax, g.by - g.ay); sx += (g.ax + g.bx) * 0.5 * wgt; sy += (g.ay + g.by) * 0.5 * wgt; sw += wgt; }
+    for (auto& g : bolt_) {
+        int fl = (int)(g.pad1 / 10.0f);
+        double wgt = g.width * g.glow * std::hypot(g.bx - g.ax, g.by - g.ay) * ((fl & 1) ? 4.0 : 1.0);
+        sx += (g.ax + g.bx) * 0.5 * wgt; sy += (g.ay + g.by) * 0.5 * wgt; sw += wgt;
+    }
     if (sw > 0) { boltLight_[0] = (float)(sx / sw); boltLight_[1] = (float)(sy / sw); }
     if (!bolt_.empty() && boltBuf_) Upload(boltBuf_.Get(), bolt_.data(), bolt_.size() * sizeof(GpuSegment));
 }
@@ -478,7 +647,8 @@ void Weather::AddSplat(float x, float y, float r) {
     sp.seed = rng_.Next();
     splats_.push_back(sp);
     // Wet slush splash droplets on the glass around the impact
-    glass_.Splash(sp.x, sp.y, 0.85f, sp.r * 0.55f);
+    // the glass step may be running on its worker right now: the splash lands after the join in Frame
+    pendingSplash_.push_back({sp.x, sp.y, 0.85f, sp.r * 0.55f});
     bursts.push_back({sp.x, sp.y, 0, -40.0f * dpi_, 14.0f, sp.r * 0.5f, 260.0f * dpi_, 0});
     audio::SnowSplat((sp.x / std::max((float)w_, 1.0f) - 0.5f) * 1.4f);
 }
@@ -499,6 +669,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     gp.rain = rainNow; gp.amount = s.glass; gp.dropSize = Lerp(0.5f, 1.8f, s.dropSize);
     gp.stickiness = s.stickiness * (1 - 0.6f * g_sky.musicBass); gp.slideSpeed = s.slideSpeed * (1 + g_sky.musicBass);   // bass shakes drops loose
     gp.beads = s.beads; gp.wind = g_sky.windNow;
+    gp.gust = Clamp01((std::fabs(g_sky.windNow) - std::fabs(s.wind)) * 1.5f);
     gp.snow = s.snow; gp.frostMelt = g_sky.frostMelt;
     gp.cursorAttract = s.cursorInteracts && s.cursorAttract && onThis;
     gp.cursorX = onThis ? (float)cur.x : -1e5f;
@@ -519,6 +690,8 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     } else {
         glass_.Step(fdt, gp);
     }
+    for (auto& ps : pendingSplash_) glass_.Splash(ps[0], ps[1], ps[2], ps[3]);
+    pendingSplash_.clear();
     if (g_sky.shakeSerial != shakeSeen_) { shakeSeen_ = g_sky.shakeSerial; glass_.Shake(g_sky.shake); }
     // thunder rattles the pane when its sound arrives (as in audio.cpp): only close, strong strikes
     if (g_sky.strike.time != thunderFor_) {
@@ -533,7 +706,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         thunderKick_ = thunderStr_;
         thunderAt_ = -1;
         // Loud close thunder snaps hanging icicles off snow-covered window ledges
-        if (thunderStr_ > 0.28f && (s.snow > 0.01f || g_sky.snowWet > 0.01f || !pileCpu_.empty())) {
+        if (thunderStr_ > 0.28f && g_sky.hasSnowLedges) {
             for (const auto& sp : spans_) {
                 if (sp.slot == 0 || sp.slot >= (uint32_t)kWindowSlots || sp.x1 - sp.x0 < 40.0f * dpi_) continue;
                 float midX = 0.5f * (sp.x0 + sp.x1);
@@ -551,7 +724,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     // window ledges on this monitor, plus the ground (top of the taskbar)
     spans_.clear();
     spans_.push_back({0, (float)w_, (float)(workRect.bottom - monitorRect.top), 0, 0});
-    if (s.windowsAreRoofs || s.snow > 0.001f || g_sky.snowWet > 0.01f) {
+    if (s.windowsAreRoofs || g_sky.hasSnowLedges) {
         for (auto& sp : tracker.Spans()) {
             float x0 = (float)(sp.x0 - monitorRect.left), x1 = (float)(sp.x1 - monitorRect.left), y = (float)(sp.y - monitorRect.top);
             if (x1 <= 0 || x0 >= w_ || y <= 0 || y >= h_) continue;
@@ -578,8 +751,14 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     // breathing on the glass: middle mouse held
     const bool breathHeld = s.breath && s.cursorInteracts && onThis && (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
     breathT_ = breathHeld ? 10.0f : std::max(0.0f, breathT_ - fdt);
-    if (frostVal > 0.01f) { iceTail_ = 90.0f; coldTime_ += fdt; }
-    else { iceTail_ = std::max(0.0f, iceTail_ - fdt); coldTime_ = std::max(0.0f, coldTime_ - fdt * 0.5f); }
+    // frost outlives a short dip in the snow (live weather flickers) by 4 s, then thaws over 10 s (rain or sun: faster);
+    // a thawed pane starts the next frost from scratch
+    if (frostVal > 0.01f) { iceTail_ = 14.0f; coldTime_ += fdt; }
+    else if (iceTail_ > 0) {
+        float thaw = 1.0f + 2.0f * Clamp01(s.rain * 2.0f) + 1.5f * Clamp01(s.sun * 1.5f);
+        iceTail_ = std::max(0.0f, iceTail_ - fdt * (iceTail_ > 10.0f ? 1.0f : thaw));
+        if (iceTail_ <= 0) { coldTime_ = 0; iceFresh_ = true; frostBakedReach_ = -1; }
+    }
     bool wiped = false;
     float wipeSeg[4] = {};
     if (onThis && lastCursorInit_) {
@@ -593,6 +772,70 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         }
     }
     if (onThis) { lastCursor_ = cur; lastCursorInit_ = true; }
+    // the stirred air: the cursor drags it along, a strike throws up a hot updraft, a music drop blasts it outward
+    if (s.fluidWind > 0.001f && fluidTex_) {
+        if (onThis && std::abs(cvx) + std::abs(cvy) > 60.0f * dpi_) fluid_.Push((float)cur.x, (float)cur.y, cvx * 0.7f, cvy * 0.7f, 70.0f * dpi_);
+        if (g_sky.strike.monitor == index && g_sky.strike.time != fluidBolt_ && g_sky.time - g_sky.strike.time < 0.2) {
+            fluidBolt_ = g_sky.strike.time;
+            float k = (1.0f - g_sky.strike.distance) * g_sky.strike.strength;
+            fluid_.Push(g_sky.strike.x * w_, h_ * 0.55f, 0, -700.0f * dpi_ * k, 160.0f * dpi_);
+            fluid_.Blast(g_sky.strike.x * w_, h_ * 0.8f, 380.0f * dpi_ * k, 0.25f * w_);
+        }
+        // a window being dragged shoves a bow wave ahead of it and leaves a wake (same size, new place = a move)
+        {
+            const RECT& f = tracker.foreground;
+            bool sameSize = fluidFgInit_ && (f.right - f.left) == (fluidFg_.right - fluidFg_.left) && (f.bottom - f.top) == (fluidFg_.bottom - fluidFg_.top);
+            float dx = (float)(f.left - fluidFg_.left), dy = (float)(f.top - fluidFg_.top);
+            if (sameSize && (dx != 0 || dy != 0) && std::abs(dx) + std::abs(dy) < 400 * dpi_ && fdt > 0) {
+                float vx = dx / fdt, vy = dy / fdt;
+                float cx = (f.left + f.right) * 0.5f - monitorRect.left, cy = (f.top + f.bottom) * 0.5f - monitorRect.top;
+                float hw = (f.right - f.left) * 0.5f, hh = (f.bottom - f.top) * 0.5f;
+                float sp = std::hypot(vx, vy), ux = vx / sp, uy = vy / sp;
+                // the leading edge, at three points along it
+                for (int k = -1; k <= 1; k++) {
+                    float ex = cx + ux * hw + (-uy) * hw * 0.6f * k, ey = cy + uy * hh + ux * hh * 0.6f * k;
+                    fluid_.Push(ex, ey, vx * 0.8f, vy * 0.8f, 90.0f * dpi_);
+                }
+            }
+            fluidFg_ = f; fluidFgInit_ = true;
+        }
+        if (g_sky.pulseAt != fluidPulse_ && g_sky.time - g_sky.pulseAt < 0.2) {
+            fluidPulse_ = g_sky.pulseAt;
+            fluid_.Blast(w_ * 0.5f, h_ * 0.62f, 520.0f * dpi_ * g_sky.pulseStr, 0.3f * w_);
+        }
+        fluid_.Step(fdt);
+    }
+    {
+        bool live = s.fluidWind > 0.001f && fluid_.Active();
+        if (fluidTex_ && (live || !fluidZeroed_)) {
+            D3D11_MAPPED_SUBRESOURCE m{};
+            if (SUCCEEDED(g_gpu.ctx->Map(fluidTex_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                const float* src = fluid_.Data();
+                const float k = live ? Clamp01(s.fluidWind) : 0.0f;
+                for (int y = 0; y < FluidWind::H; y++) {
+                    float* row = (float*)((uint8_t*)m.pData + y * m.RowPitch);
+                    for (int x = 0; x < FluidWind::W * 2; x++) row[x] = src[y * FluidWind::W * 2 + x] * k;
+                }
+                g_gpu.ctx->Unmap(fluidTex_.Get(), 0);
+            }
+            fluidZeroed_ = !live;
+        }
+        g_gpu.ctx->CSSetShaderResources(12, 1, fluidSrv_.GetAddressOf());
+    }
+    // squeegee: a blade sweeps from left to right in 0.9 s, taking drops and fog with it
+    if (g_sky.squeegeeSerial != squeegeeSeen_) { squeegeeSeen_ = g_sky.squeegeeSerial; squeegeeAt_ = g_sky.time; squeegeeX_ = -60.0f * dpi_; }
+    if (squeegeeAt_ >= 0) {
+        float u = Clamp01((float)(g_sky.time - squeegeeAt_) / 0.9f);
+        float x = Lerp(-60.0f * dpi_, (float)w_ + 60.0f * dpi_, u * u * (3 - 2 * u));
+        const float stepX = 18.0f * dpi_;
+        for (float xx = squeegeeX_; xx < x; xx += stepX) {
+            float tilt = 0.06f * h_;   // a slightly slanted blade
+            glass_.Finger(xx + tilt, -20.0f, xx - tilt, (float)h_ + 20.0f, 46.0f * dpi_);
+        }
+        if (x > squeegeeX_) glass_.Sweep(squeegeeX_, x, 0.06f * h_);
+        squeegeeX_ = std::max(squeegeeX_, x);
+        if (u >= 1) squeegeeAt_ = -1;
+    }
     if (g_sky.clearSerial != clearSeen_) {   // "clear the glass": no drops, and a wipe across the whole pane for the fog
         clearSeen_ = g_sky.clearSerial;
         glass_.Clear();
@@ -640,7 +883,14 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     gc.showInCap = (cap && cap->compensate) ? 1.0f : 0.0f;
     gc.reflectK = s.reflectStrength;
     gc.parallax[0] = parallax_[0]; gc.parallax[1] = parallax_[1];
-    gc.hdrPeak = hdrActive ? std::clamp(3.2f / std::max(paperWhite, 0.8f), 1.4f, 3.0f) : 1.0f;
+    // highlight headroom over paper white: from the panel's own peak when it reports one (a Peak 1000 QD-OLED at
+    // 240 nits white has ~4x), else a cautious guess
+    if (hdrActive && panelPeakNits_ > 0) gc.hdrPeak = std::clamp(panelPeakNits_ / (80.0f * std::max(paperWhite, 0.5f)), 1.2f, 8.0f);
+    else gc.hdrPeak = hdrActive ? std::clamp(3.2f / std::max(paperWhite, 0.8f), 1.4f, 3.0f) : 1.0f;
+    gc.hdrPeakAbs = hdrActive && panelPeakNits_ > 0 ? panelPeakNits_ / 80.0f : 0.0f;
+    gc.hdrFullAbs = hdrActive && panelFullNits_ > 0 ? panelFullNits_ / 80.0f : 0.0f;
+    gc.hdrOn = hdrActive ? 1.0f : 0.0f;
+    gc.oled = panelOled_ ? 1.0f : 0.0f;
     Upload(glassCb_.Get(), &gc, sizeof gc);
 
     // hail, the sun after a storm, ground fog, time of day: everything here is zero (and its passes are skipped) unless asked for
@@ -668,7 +918,45 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     }
     sk.hailAmt = s.hail; sk.hailSize = s.hailSize;
     sk.hailActive = s.hail > 0.003f ? (uint32_t)(std::pow(Clamp01(s.hail), 1.2f) * kMaxHail * areaK) : 0u;
-    sk.clouds = Clamp01(std::max(s.stormClouds, s.storm * 0.45f)) * (1.0f - 0.85f * v);
+    sk.clouds = Clamp01(s.stormClouds) * (1.0f - 0.85f * v);   // only the storm-clouds setting (Thunderstorm, a summoned storm): lightning alone brings none
+    sk.aurora = Clamp01(s.aurora) * (1.0f - 0.8f * v) * (1.0f - 0.7f * Clamp01(sk.clouds * 1.5f));
+    sk.ambilight = Clamp01(s.ambilight);
+    sk.monX = (float)(monitorRect.left - GetSystemMetrics(SM_XVIRTUALSCREEN)); sk.monY = (float)(monitorRect.top - GetSystemMetrics(SM_YVIRTUALSCREEN));
+    sk.ambiRect[0] = (float)(tracker.foreground.left - monitorRect.left); sk.ambiRect[1] = (float)(tracker.foreground.top - monitorRect.top);
+    sk.ambiRect[2] = (float)(tracker.foreground.right - monitorRect.left); sk.ambiRect[3] = (float)(tracker.foreground.bottom - monitorRect.top);
+    {   // god rays: the occlusion map spans the screen and the way to the (usually off-screen) sun
+        float sx = sk.sunPx[0], sy = sk.sunPx[1];
+        sk.occRect[0] = std::min(0.0f, sx - 0.06f * w_); sk.occRect[1] = std::min(0.0f, sy - 0.06f * h_);
+        sk.occRect[2] = std::max((float)w_, sx + 0.06f * w_); sk.occRect[3] = std::max((float)h_, sy + 0.06f * h_);
+        sk.rayDark = 1.0f; sk.motes = 0.7f; sk.burst = 0.3f; sk.antisolar = 0.4f;
+        // the music in the light: the beams breathe with the bass and brighten with the sung word
+        sk.sunPulse = 1.0f + 0.55f * Clamp01(g_sky.musicBass) * s.mwLight * s.musicWeather + 0.35f * std::max(0.0f, g_sky.musicLight - 1.0f);
+        // polar transmittance sector covering the 4 screen corners (or 360 deg if the sun is on-screen)
+        constexpr float kPi = 3.14159265f;
+        float corners[4][2] = {{0.0f, 0.0f}, {(float)w_, 0.0f}, {0.0f, (float)h_}, {(float)w_, (float)h_}};
+        float rMax = 1.0f;
+        for (int c = 0; c < 4; c++) rMax = std::max(rMax, std::hypot(corners[c][0] - sx, corners[c][1] - sy));
+        sk.sunRMax = rMax * 1.06f;
+        if (sx >= -4.0f && sx <= w_ + 4.0f && sy >= -4.0f && sy <= h_ + 4.0f) {
+            sk.sunThetaCenter = 0.0f; sk.sunHalfSpan = kPi;
+        } else {
+            float tc = std::atan2(h_ * 0.5f - sy, w_ * 0.5f - sx);
+            float minA = kPi, maxA = -kPi;
+            for (int c = 0; c < 4; c++) {
+                float a = std::atan2(corners[c][1] - sy, corners[c][0] - sx) - tc;
+                a = std::atan2(std::sin(a), std::cos(a));
+                minA = std::min(minA, a); maxA = std::max(maxA, a);
+            }
+            float midA = tc + 0.5f * (minA + maxA);
+            sk.sunThetaCenter = std::atan2(std::sin(midA), std::cos(midA));
+            sk.sunHalfSpan = std::min(kPi, 0.5f * (maxA - minA) + 0.06f);
+        }
+        sk.penumbraScale = Lerp(1.10f, 0.68f, ss01(0.05f, 0.55f, sunH));
+        sk.cloudSigma = Lerp(28.0f, 14.0f, Clamp01(sk.clouds));
+        sk.nearSigma = 26.0f;
+        sk.nearDecay = 2.6f;
+        sk.sunBreak = Clamp01(sk.clouds * 1.2f) * 0.78f;
+    }
     Upload(skyCb_.Get(), &sk, sizeof sk);
     if (sk.hailActive > 0) hailDrain_ = 3.0f; else hailDrain_ = std::max(0.0f, hailDrain_ - fdt);
     const bool hailOn = sk.hailActive > 0 || hailDrain_ > 0;
@@ -687,6 +975,12 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     FxCB fx{};
     fx.boltOn = (g_sky.strike.monitor == index && !bolt_.empty()) ? 1.0f : 0.0f;
     fx.boltPos[0] = boltLight_[0]; fx.boltPos[1] = boltLight_[1];
+    if (fx.boltOn > 0.5f) { g_sky.strike.vx = monitorRect.left + boltLight_[0]; g_sky.strike.vy = monitorRect.top + boltLight_[1]; g_sky.strike.vAt = g_sky.strike.time; }
+    else if (g_sky.strike.vAt == g_sky.strike.time) {
+        // a bolt on the neighbouring screen: its sheet of light spills over from that side
+        fx.boltPos[0] = (float)(g_sky.strike.vx - monitorRect.left); fx.boltPos[1] = (float)(g_sky.strike.vy - monitorRect.top);
+        fx.boltOn = 0.25f;
+    } else { fx.boltPos[0] = w_ * 0.5f; fx.boltPos[1] = h_ * 0.3f; }
     fx.fx = fxOn ? lw : 0.0f;
     fx.hasLyrics = fxOn ? 1.0f : 0.0f;
     fx.scrim = fxOn ? Clamp01(s.lyricScrim) * (1.0f - 0.3f * v) : 0.0f;
@@ -710,7 +1004,20 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     WinCB wc{};
     wc.shadow = s.windowShadows; wc.depth = s.windowDepth;
     wc.foggedLyrics = (lyrics && strcmp(kinetic::CurrentLook().direction, "Fogged Glass") == 0) ? 1.0f : 0.0f;
-    if (s.windowShadows > 0.001f || s.windowDepth > 0.001f || s.sun > 0.003f || g_sky.sunBreak > 0.003f || (rainNow > 0.08f && s.windowsAreRoofs)) {
+    {
+        // living Fogged Glass: each sung word leaves a little water on the pane under it, now and then enough to run
+        float sung[8 * 3];
+        int n = kinetic::SungSince(sungSeen_, sung, 8);
+        if (wc.foggedLyrics > 0.5f) breathT_ = std::max(breathT_, 12.0f);   // keeps the breath layer (and its ghosts) alive
+        if (wc.foggedLyrics > 0.5f)
+            for (int k = 0; k < n; k++) {
+                float x = sung[k * 3] * w_, y = sung[k * 3 + 1] * h_ + 26.0f * dpi_;
+                glass_.Splash(x + rng_.Range(-30.0f, 30.0f) * dpi_, y, 0.25f + 0.35f * sung[k * 3 + 2], 18.0f * dpi_);
+            }
+    }
+    // the front window only counts when it is a real one on this monitor (not the desktop or a fullscreen game)
+    wc.sandwich = (s.stormDepth > 0.001f && !s.wallpaperMode) ? Clamp01(s.stormDepth) : 0.0f;
+    if (wc.sandwich > 0 || s.windowShadows > 0.001f || s.windowDepth > 0.001f || s.sun > 0.003f || g_sky.sunBreak > 0.003f || (rainNow > 0.08f && s.windowsAreRoofs)) {
         for (const RECT& r : tracker.Windows()) {
             if (r.right <= monitorRect.left || r.left >= monitorRect.right || r.bottom <= monitorRect.top || r.top >= monitorRect.bottom) continue;
             if (wc.count >= (uint32_t)kMaxWinRects) break;
@@ -735,10 +1042,10 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     ctx->CSSetConstantBuffers(0, 1, cbs);
     ctx->VSSetConstantBuffers(0, 1, cbs);
     ctx->PSSetConstantBuffers(0, 1, cbs);
-    ID3D11SamplerState* samps[] = {g_gpu.linearClamp.Get(), g_gpu.pointClamp.Get(), g_gpu.linearWrap.Get(), g_gpu.linearClamp.Get()};
-    ctx->PSSetSamplers(0, 4, samps);
-    ctx->VSSetSamplers(0, 4, samps);
-    ctx->CSSetSamplers(0, 4, samps);
+    ID3D11SamplerState* samps[] = {g_gpu.linearClamp.Get(), g_gpu.pointClamp.Get(), g_gpu.linearWrap.Get(), g_gpu.linearClamp.Get(), g_gpu.linearClamp.Get()};
+    ctx->PSSetSamplers(0, 5, samps);
+    ctx->VSSetSamplers(0, 5, samps);
+    ctx->CSSetSamplers(0, 5, samps);
     D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
     D3D11_VIEWPORT qv{0, 0, (float)qw_, (float)qh_, 0, 1};
     ctx->RSSetState(g_gpu.raster.Get());
@@ -776,7 +1083,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     bindFx();
 
     // --- snow shed from windows that moved fast, closed or resized: turn their pile into falling clumps
-    for (auto& e : tracker.Sheds()) pendingSheds_.push_back(e);
+    if (g_sky.hasSnowLedges) for (auto& e : tracker.Sheds()) pendingSheds_.push_back(e);   // no snow: nothing to shake off
     if (!pendingSheds_.empty()) {
         // handled by one compute dispatch per slot; the shader reads the slot's heights, spawns debris, clears them
         for (auto& e : pendingSheds_) {
@@ -789,7 +1096,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             ctx->CSSetUnorderedAccessViews(1, 2, u, nullptr);   // gHeights u1, gDebrisRW u2 (snow.hlsl)
             ctx->CSSetShader(g_gpu.CS("snow.hlsl", "CS_Shed"), nullptr, 0);
             ctx->Dispatch((cols_ + 63) / 64, 1, 1);
-            if (e.slot > 0 && e.slot < kWindowSlots && (s.snow > 0.01f || s.snowPile > 0.1f))
+            if (e.slot > 0 && e.slot < kWindowSlots && g_sky.hasSnowLedges)
                 audio::IcicleSnap(((0.5f * (e.rect.left + e.rect.right) - monitorRect.left) / std::max((float)w_, 1.0f) - 0.5f) * 1.4f);
         }
         pendingSheds_.clear();
@@ -832,7 +1139,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     } else kinetic::TakeShatters(nullptr, 0);
 
     // --- windows ploughing through snow on taskbar/other ledges as they drag across
-    if (s.windowsAreRoofs && !tracker.Ploughs().empty() && (s.snow > 0.01f || g_sky.snowWet > 0.01f || s.snowPile > 0.01f)) {
+    if (s.windowsAreRoofs && !tracker.Ploughs().empty() && g_sky.hasSnowLedges) {
         for (const auto& pl : tracker.Ploughs()) {
             float pL = (float)(pl.prev.left - monitorRect.left), pR = (float)(pl.prev.right - monitorRect.left);
             float cL = (float)(pl.cur.left - monitorRect.left), cR = (float)(pl.cur.right - monitorRect.left);
@@ -886,6 +1193,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
 
     // --- the snowmen's work on the piles: snow scooped up or thrown back, clumps flung out
     if (!edits.empty() || !bursts.empty()) {
+        debrisUntil_ = g_sky.time + 12.0;   // keep the debris pass running until these clumps have landed
         size_t ne = std::min(edits.size(), (size_t)kMaxSnowEdits), nb = std::min(bursts.size(), (size_t)kMaxSnowBursts);
         if (ne) Upload(editBuf_.Get(), edits.data(), ne * sizeof(SnowEdit));
         if (nb) Upload(burstBuf_.Get(), bursts.data(), nb * sizeof(SnowBurst));
@@ -923,6 +1231,20 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             ctx->CSSetUnorderedAccessViews(0, 2, nullUav, nullptr);
         }
 
+        // autumn leaves
+        uint32_t leafActive = s.leaves > 0.003f ? (uint32_t)(std::pow(Clamp01(s.leaves), 1.3f) * kMaxLeaves * std::min(1.0f, (float)w_ * h_ / (2560.0f * 1440.0f) + 0.3f)) : 0u;
+        if (leafActive > 0) leafDrain_ = 1200; else if (leafDrain_ > 0) leafDrain_--;
+        if (leafActive > 0 || leafDrain_ > 0) {
+            struct { uint32_t active; float amount, pad[2]; } lc{leafActive, s.leaves, {0, 0}};
+            Upload(leafCb_.Get(), &lc, sizeof lc);
+            ctx->CSSetConstantBuffers(8, 1, leafCb_.GetAddressOf());
+            ctx->CSSetShaderResources(0, 1, spanSrv_.GetAddressOf());
+            ctx->CSSetUnorderedAccessViews(0, 1, leafUav_.GetAddressOf(), nullptr);
+            ctx->CSSetShader(g_gpu.CS("leaves.hlsl", "CS_Leaves"), nullptr, 0);
+            ctx->Dispatch(kMaxLeaves / 64, 1, 1);
+            ctx->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
+        }
+
         if (hailOn) {
             ID3D11ShaderResourceView* hs[] = {spanSrv_.Get(), heightSrv_.Get()};
             ctx->CSSetShaderResources(0, 2, hs);                       // ledges and the snow on them (read only)
@@ -942,18 +1264,23 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             ctx->CSSetUnorderedAccessViews(0, 4, nullUav, nullptr);
         }
 
-        {
+        // no snow anywhere and nothing flying: the pile and debris passes have nothing to do
+        pileWork_ = g_sky.hasSnowLedges || c.snowActive > 0 || snowDrain_ > 0;
+        const bool debrisWork = pileWork_ || fxOn || g_sky.time < debrisUntil_;
+        if (debrisWork) {
             ID3D11UnorderedAccessView* ud[] = {heightUav_.Get(), debrisUav_.Get()};
             ctx->CSSetUnorderedAccessViews(1, 2, ud, nullptr);
             ctx->CSSetShader(g_gpu.CS("snow.hlsl", "CS_Debris"), nullptr, 0);
             ctx->Dispatch((kMaxDebris + 255) / 256, 1, 1);
-            ctx->CSSetShader(g_gpu.CS("snow.hlsl", "CS_Settle"), nullptr, 0);
-            ctx->Dispatch((cols_ + 63) / 64, kMaxSlots, 1);
+            if (pileWork_) {
+                ctx->CSSetShader(g_gpu.CS("snow.hlsl", "CS_Settle"), nullptr, 0);
+                ctx->Dispatch((cols_ + 63) / 64, kMaxSlots, 1);
+            }
             ctx->CSSetUnorderedAccessViews(1, 2, nullUav, nullptr);
         }
 
         // 1D pre-smooth of snow heights -> (h, dh/dx) once per column instead of 63 taps per pixel in PS_Pile!
-        {
+        if (pileWork_) {
             ID3D11ShaderResourceView* hs[] = {heightSrv_.Get()};
             ctx->CSSetShaderResources(0, 1, hs);
             ctx->CSSetUnorderedAccessViews(0, 1, pileSmoothUav_.GetAddressOf(), nullptr);
@@ -1064,6 +1391,28 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             float tick = 0;
             if (iceAcc_ >= 1.0f / 12) { tick = iceAcc_; iceAcc_ = 0; }
             icePass(tick);
+            // bake the frost pattern when it has grown visibly (see PS_FrostBake)
+            if (ic.vis > 0.003f && std::abs(ic.reach - frostBakedReach_) > 0.0015f) {
+                int fw = std::max(1, w_ / 2), fh = std::max(1, h_ / 2);
+                if (!frostTex_[0]) {
+                    const UINT rt = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+                    MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, fw, fh, rt, frostTex_[0], &frostSrv_[0], nullptr, &frostRtv_[0]);
+                    MakeTexture(DXGI_FORMAT_R8_UNORM, fw, fh, rt, frostTex_[1], &frostSrv_[1], nullptr, &frostRtv_[1]);
+                }
+                if (frostRtv_[0] && frostRtv_[1]) {
+                    frostBakedReach_ = ic.reach;
+                    D3D11_VIEWPORT fv{0, 0, (float)fw, (float)fh, 0, 1};
+                    ctx->RSSetViewports(1, &fv);
+                    ID3D11RenderTargetView* rts[2] = {frostRtv_[0].Get(), frostRtv_[1].Get()};
+                    ctx->OMSetRenderTargets(2, rts, nullptr);
+                    ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
+                    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+                    ctx->PSSetShader(g_gpu.PS("composite.hlsl", "PS_FrostBake"), nullptr, 0);
+                    ctx->Draw(3, 0);
+                    ctx->OMSetRenderTargets(0, nullptr, nullptr);
+                }
+            }
         } else {
             Upload(iceCb_.Get(), &ic, sizeof ic);
         }
@@ -1073,6 +1422,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
     // --- lyrics: flatten them (with their snow and water) onto the desktop copy, so the glass refracts them,
     // and build their bloom
     ID3D11ShaderResourceView* scene = cap && cap->srv ? cap->srv.Get() : blackSrv_.Get();
+    if (cap && !(lyrics && behindGlass)) cap->EnsureMips();   // otherwise the lyric scene copy below makes its own mips
     ID3D11ShaderResourceView* bloom = blackSrv_.Get();
     if (lyrics) {
         if (!sceneTex_) {
@@ -1178,6 +1528,8 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
                                             shafts ? shaftSrv_.Get() : blackSrv_.Get(), boltTexSrv_.Get()};
         ctx->PSSetShaderResources(0, 7, srvs);
         ctx->PSSetShaderResources(11, 1, iceSrv_[iceCur_].GetAddressOf());
+        ID3D11ShaderResourceView* fr[2] = {frostSrv_[0] ? frostSrv_[0].Get() : blackSrv_.Get(), frostSrv_[1] ? frostSrv_[1].Get() : blackSrv_.Get()};
+        ctx->PSSetShaderResources(13, 2, fr);
         ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
@@ -1185,9 +1537,66 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->Draw(3, 0);
         ctx->PSSetShaderResources(0, 7, nullSrv);
         ctx->PSSetShaderResources(11, 1, nullSrv);
+        ctx->PSSetShaderResources(13, 2, nullSrv);
     }
 
     ProfMark(6);
+    // --- sun polar transmittance (runs before particles, clouds, fog, and sun so every consumer shares gSunPolar on t15)
+    if (sunOn) {
+        const UINT rt = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        const UINT csBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        int wantOccW = std::max(8, (int)(w_ * 1.45f / 2)), wantOccH = std::max(8, (int)(h_ * 1.65f / 2));
+        if (!sunOccTex_ || sunOccW_ != wantOccW || sunOccH_ != wantOccH) {
+            sunOccW_ = wantOccW; sunOccH_ = wantOccH;
+            MakeTexture(DXGI_FORMAT_R8G8_UNORM, sunOccW_, sunOccH_, rt, sunOccTex_, &sunOccSrv_, nullptr, &sunOccRtv_);
+        }
+        if (!sunPolarRaw_) MakeTexture(DXGI_FORMAT_R16G16_FLOAT, 1024, 128, csBind, sunPolarRaw_, &sunPolarRawSrv_, &sunPolarRawUav_, nullptr);
+        if (!sunPolarTex_) MakeTexture(DXGI_FORMAT_R16G16B16A16_FLOAT, 1024, 128, csBind, sunPolarTex_, &sunPolarSrv_, &sunPolarUav_, nullptr);
+        if (sunOccRtv_ && sunPolarRawUav_ && sunPolarUav_) {
+            ctx->PSSetShaderResources(15, 1, nullSrv);
+            // Pass 1: half-res 2-channel occlusion (R: real clouds + off-screen gobo, G: lyrics + leaves)
+            D3D11_VIEWPORT ov{0, 0, (float)sunOccW_, (float)sunOccH_, 0, 1};
+            ctx->RSSetViewports(1, &ov);
+            ctx->OMSetRenderTargets(1, sunOccRtv_.GetAddressOf(), nullptr);
+            ctx->OMSetBlendState(g_gpu.blendOpaque.Get(), nullptr, 0xffffffff);
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+            ctx->PSSetShader(g_gpu.PS("sky.hlsl", "PS_SunOcc"), nullptr, 0);
+            ctx->Draw(3, 0);
+            if (leafDrain_ > 0) {
+                ctx->OMSetBlendState(g_gpu.blendMax.Get(), nullptr, 0xffffffff);
+                ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                ctx->VSSetShaderResources(0, 1, leafSrv_.GetAddressOf());
+                ctx->VSSetShader(g_gpu.VS("leaves.hlsl", "VS_LeafOcc"), nullptr, 0);
+                ctx->PSSetShader(g_gpu.PS("leaves.hlsl", "PS_LeafOcc"), nullptr, 0);
+                ctx->DrawInstanced(4, kMaxLeaves, 0, 0);
+                ctx->VSSetShaderResources(0, 1, nullSrv);
+            }
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            // Pass 2: polar Beer-Lambert prefix scan (1024 angles x 128 radial steps)
+            ctx->CSSetShaderResources(4, 1, sunOccSrv_.GetAddressOf());
+            ctx->CSSetUnorderedAccessViews(0, 1, sunPolarRawUav_.GetAddressOf(), nullptr);
+            ctx->CSSetShader(g_gpu.CS("sky.hlsl", "CS_SunPolar"), nullptr, 0);
+            ctx->Dispatch(16, 1, 1);
+            ctx->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
+            ctx->CSSetShaderResources(4, 1, nullSrv);
+            // Pass 3: 1D angular blur along theta (R sharp, G mid, B wide, A blocker rOcc)
+            ctx->CSSetShaderResources(5, 1, sunPolarRawSrv_.GetAddressOf());
+            ctx->CSSetUnorderedAccessViews(0, 1, sunPolarUav_.GetAddressOf(), nullptr);
+            ctx->CSSetShader(g_gpu.CS("sky.hlsl", "CS_PolarBlurX"), nullptr, 0);
+            ctx->Dispatch(8, 128, 1);
+            ctx->CSSetUnorderedAccessViews(0, 1, nullUav, nullptr);
+            ctx->CSSetShaderResources(5, 1, nullSrv);
+            // restore main render target and bind gSunPolar globally on t15
+            ctx->OMSetRenderTargets(1, &target, nullptr);
+            ctx->RSSetViewports(1, &vp);
+            ctx->PSSetShaderResources(15, 1, sunPolarSrv_.GetAddressOf());
+        } else {
+            ctx->PSSetShaderResources(15, 1, blackSrv_.GetAddressOf());
+        }
+    } else {
+        ctx->PSSetShaderResources(15, 1, blackSrv_.GetAddressOf());
+    }
     // --- particles and lightning, blended over the composite
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     ID3D11ShaderResourceView* desk = scene;
@@ -1195,7 +1604,10 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->VSSetShaderResources(0, 1, boltSrv_.GetAddressOf());
         ctx->OMSetBlendState(g_gpu.blendAdd.Get(), nullptr, 0xffffffff);
         ctx->VSSetShader(g_gpu.VS("lightning.hlsl", "VS_Bolt"), nullptr, 0);
-        ctx->PSSetShader(g_gpu.PS("lightning.hlsl", "PS_Bolt"), nullptr, 0);
+        ctx->PSSetShader(g_gpu.PS("lightning.hlsl", "PS_BoltGlow"), nullptr, 0);
+        ctx->DrawInstanced(4, (UINT)bolt_.size(), 0, 0);
+        ctx->OMSetBlendState(g_gpu.blendMax.Get(), nullptr, 0xffffffff);
+        ctx->PSSetShader(g_gpu.PS("lightning.hlsl", "PS_BoltCore"), nullptr, 0);
         ctx->DrawInstanced(4, (UINT)bolt_.size(), 0, 0);
     }
     ctx->OMSetBlendState(g_gpu.blendPremul.Get(), nullptr, 0xffffffff);
@@ -1206,9 +1618,10 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->PSSetShaderResources(0, 3, v);
         ctx->VSSetShader(g_gpu.VS("snow.hlsl", "VS_Pile"), nullptr, 0);
         ctx->PSSetShader(g_gpu.PS("snow.hlsl", "PS_Pile"), nullptr, 0);
-        ctx->DrawInstanced(4, (UINT)spans_.size(), 0, 0);
+        if (pileWork_) ctx->DrawInstanced(4, (UINT)spans_.size(), 0, 0);
         ctx->PSSetShaderResources(0, 3, nullSrv);
     }
+    ProfMark(7);
     // --- snowmen, ray marched, standing on the piles
     snowman::Instances(monitorRect, smInst_);
     static const bool noSnowmanDraw = TestArg(L"--no-snowman-draw", 0) > 0;   // snapshot runs: what the drawing costs
@@ -1241,7 +1654,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->VSSetShaderResources(0, 1, nullSrv);
         ctx->PSSetShaderResources(0, 2, nullSrv);
     }
-    ProfMark(7);
+    ProfMark(8);
     if (c.rainActive > 0 || rainDrain_ > 0) {
         ID3D11ShaderResourceView* v[] = {rainSrv_.Get()};
         ctx->VSSetShaderResources(0, 1, v);
@@ -1251,7 +1664,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         uint32_t nRain = (rainDrain_ > 0 && c.rainActive == 0) ? kMaxRain : std::min<uint32_t>(kMaxRain, c.rainActive + 256);
         ctx->DrawInstanced(4, nRain, 0, 0);
     }
-    ProfMark(8);
+    ProfMark(9);
     {
         ID3D11ShaderResourceView* v[] = {snowSrv_.Get()};
         ctx->VSSetShaderResources(0, 1, v);
@@ -1273,7 +1686,7 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             ctx->DrawInstanced(4, kMaxFrag, 0, 0);
         }
     }
-    ProfMark(9);
+    ProfMark(10);
     // --- hail: ice pellets and the marks the big ones leave on the glass
     if (hailOn) {
         ID3D11ShaderResourceView* hv[] = {hailSrv_.Get()};
@@ -1284,8 +1697,30 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
         ctx->DrawInstanced(4, kMaxHail, 0, 0);
         ctx->VSSetShaderResources(0, 1, nullSrv);
     }
-    ProfMark(10);
+    if (leafDrain_ > 0) {
+        ctx->VSSetShaderResources(0, 1, leafSrv_.GetAddressOf());
+        ctx->PSSetShaderResources(1, 1, &desk);
+        ctx->VSSetShader(g_gpu.VS("leaves.hlsl", "VS_Leaf"), nullptr, 0);
+        ctx->PSSetShader(g_gpu.PS("leaves.hlsl", "PS_Leaf"), nullptr, 0);
+        ctx->DrawInstanced(4, kMaxLeaves, 0, 0);
+        ctx->VSSetShaderResources(0, 1, nullSrv);
+    }
+    ProfMark(11);
     // --- the sky: storm cloud band, ground fog, the sun (shafts, rainbow, glints, flare, window edges) and the time-of-day grade
+    // northern lights and ambilight, under the clouds
+    {
+        const bool auroraOn = s.aurora > 0.003f, ambiOn = s.ambilight > 0.003f && cap && cap->available && tracker.foreground.right > tracker.foreground.left;
+        if (auroraOn || ambiOn) {
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
+            ctx->VSSetConstantBuffers(4, 1, winCb_.GetAddressOf());
+            ctx->OMSetBlendState(g_gpu.blendAdd.Get(), nullptr, 0xffffffff);
+            ctx->PSSetShaderResources(0, 1, &desk);
+            ctx->PSSetShader(g_gpu.PS("aurora.hlsl", "PS_Aurora"), nullptr, 0);
+            ctx->Draw(3, 0);
+            ctx->PSSetShaderResources(0, 1, nullSrv);
+        }
+    }
     if (cloudsOn || fogOn || sunOn || gradeOn) {
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
@@ -1350,10 +1785,12 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             }
         }
         if (sunOn) {
-            ctx->OMSetBlendState(g_gpu.blendAdd.Get(), nullptr, 0xffffffff);
+            ctx->OMSetBlendState(g_gpu.blendPremul.Get(), nullptr, 0xffffffff);   // light added, the gaps between the beams shaded
             ctx->PSSetShaderResources(1, 1, fieldSrv_.GetAddressOf());
+            ctx->PSSetShaderResources(4, 1, sunOccSrv_ ? sunOccSrv_.GetAddressOf() : blackSrv_.GetAddressOf());
             ctx->PSSetShader(g_gpu.PS("sky.hlsl", "PS_Sun"), nullptr, 0);
             ctx->Draw(3, 0);
+            ctx->PSSetShaderResources(4, 1, nullSrv);
             if (wc.count > 0) {
                 ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                 ctx->VSSetShader(g_gpu.VS("sky.hlsl", "VS_Edge"), nullptr, 0);
@@ -1363,9 +1800,10 @@ void Weather::Frame(ID3D11RenderTargetView* target, DesktopCapture* cap, WindowT
             ctx->PSSetShaderResources(1, 1, nullSrv);
         }
     }
-    ProfMark(11);
+    ProfMark(12);
     ctx->VSSetShaderResources(0, 2, nullSrv);
     ctx->PSSetShaderResources(0, 11, nullSrv);
+    ctx->PSSetShaderResources(15, 1, nullSrv);
     ctx->CSSetShaderResources(8, 3, nullSrv);
     ctx->OMSetRenderTargets(0, nullptr, nullptr);
 
@@ -1458,7 +1896,7 @@ void Weather::ReadPiles() {
 
 void Weather::ProfEnd() {
     auto* ctx = g_gpu.ctx.Get();
-    ProfMark(12);
+    ProfMark(13);
     ctx->End(tDisjoint_[tk_].Get());
     extern bool g_snapshotMode;
     if (g_snapshotMode) ctx->Flush();   // offscreen runs never present, so nothing would send the queries out
@@ -1476,7 +1914,7 @@ void Weather::ProfEnd() {
             tSum_ += double(st[kProf] - st[2]) / double(dj.Frequency) * 1000.0;   // the weather alone: without capture and lyric layer
             if (++tCount_ == 1200) {
                 LOG("gpu weather %d: %.3f ms per frame (avg of %d, lyrics %s, lyric weather %.2f)", index, tSum_ / tCount_, tCount_, profLyrics_ ? "on" : "off", profLw_);
-                static const char* nm[kProf] = {"capture", "lyrics", "sim", "field+fog", "lyric scene", "shafts+bolt", "composite", "piles", "rain", "snow+debris", "hail", "sky", "ring copy"};
+                static const char* nm[kProf] = {"capture", "lyrics", "sim", "field+fog", "lyric scene", "shafts+bolt", "composite", "piles", "snowmen", "rain", "snow+debris", "hail", "sky", "ring copy"};
                 char line[300]; int n = snprintf(line, sizeof line, "gpu passes %d:", index);
                 for (int i = 0; i < kProf; i++) { n += snprintf(line + n, sizeof line - n, " %s %.3f", nm[i], tPass_[i] / tCount_); tPass_[i] = 0; }
                 LOG("%s", line);

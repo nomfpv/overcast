@@ -5,7 +5,7 @@
 
 // App features around the weather: global hotkeys, battery saver, time-of-day schedule and the focus timer.
 namespace appfeat {
-enum Action { kNextPreset, kPrevPreset, kClearGlass, kToggleLyrics, kTogglePause, kSaveClip, kActionCount };
+enum Action { kNextPreset, kPrevPreset, kClearGlass, kToggleLyrics, kTogglePause, kSaveClip, kSummonStorm, kSqueegee, kActionCount };
 const char* ActionName(int a);
 
 // ---- hotkeys (main thread). code = modifiers (MOD_*) << 16 | virtual key, 0 = none

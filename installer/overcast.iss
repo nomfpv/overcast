@@ -50,6 +50,7 @@ Name: "autostart"; Description: "Start overcast when I sign in to Windows"; Flag
 [Files]
 Source: "{#Dist}\overcast.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Dist}\shaders\*"; DestDir: "{app}\shaders"; Flags: ignoreversion recursesubdirs
+Source: "{#Dist}\fonts\*"; DestDir: "{app}\fonts"; Flags: ignoreversion recursesubdirs
 Source: "..\sounds\README.txt"; DestDir: "{app}\sounds"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 

@@ -49,8 +49,9 @@ bool DesktopCapture::Open() {
     DXGI_OUTDUPL_DESC dd;
     dup_->GetDesc(&dd);
     hdrSource = dd.ModeDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    rotation_ = dd.Rotation >= DXGI_MODE_ROTATION_ROTATE90 && dd.Rotation <= DXGI_MODE_ROTATION_ROTATE270 ? (int)dd.Rotation - 1 : 0;
     available = true;
-    LOG("desktop capture on, source format %d", (int)dd.ModeDesc.Format);
+    LOG("desktop capture on, source format %d, rotation %d", (int)dd.ModeDesc.Format, rotation_ * 90);
     return true;
 }
 
@@ -128,7 +129,24 @@ bool DesktopCapture::Update() {
         if (FAILED(res.As(&frame)) || !frame) { dup_->ReleaseFrame(); return false; }
         D3D11_TEXTURE2D_DESC fd;
         frame->GetDesc(&fd);
+        hdrSource = fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;   // follows HDR being switched on or off
         auto* ctx = g_gpu.ctx.Get();
+        // what changed: a frame with no dirty rects (only the cursor moved, or nothing) needs no copy at all;
+        // without move rects the dirty rects alone can be copied
+        UINT nDirty = 0, nMove = 0;
+        bool partial = false;
+        if (info.TotalMetadataBufferSize > 0 && !compensate) {
+            if (meta_.size() < info.TotalMetadataBufferSize) meta_.resize(info.TotalMetadataBufferSize);
+            UINT got = 0;
+            if (SUCCEEDED(dup_->GetFrameMoveRects((UINT)meta_.size(), (DXGI_OUTDUPL_MOVE_RECT*)meta_.data(), &got))) nMove = got / sizeof(DXGI_OUTDUPL_MOVE_RECT);
+            else nMove = 1;
+            got = 0;
+            if (nMove == 0 && SUCCEEDED(dup_->GetFrameDirtyRects((UINT)meta_.size(), (RECT*)meta_.data(), &got))) {
+                nDirty = got / sizeof(RECT);
+                partial = true;
+                if (nDirty == 0) { dup_->ReleaseFrame(); return false; }
+            }
+        }
         if (compensate && (int)fd.Width == w_ && (int)fd.Height == h_) {
             if (!raw_ || rawDesc_.Format != fd.Format) {
                 D3D11_TEXTURE2D_DESC rd = fd;
@@ -169,8 +187,15 @@ bool DesktopCapture::Update() {
             ID3D11ShaderResourceView* nul[5] = {};
             ctx->PSSetShaderResources(0, 5, nul);
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
-        } else if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (int)fd.Width == w_ && (int)fd.Height == h_) {
-            ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
+        } else if (fd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (int)fd.Width == w_ && (int)fd.Height == h_ && rotation_ == 0) {
+            if (partial && nDirty <= 64) {
+                const RECT* rc = (const RECT*)meta_.data();
+                for (UINT k = 0; k < nDirty; k++) {
+                    D3D11_BOX b{(UINT)std::max(0L, rc[k].left), (UINT)std::max(0L, rc[k].top), 0,
+                                (UINT)std::min((LONG)w_, rc[k].right), (UINT)std::min((LONG)h_, rc[k].bottom), 1};
+                    if (b.right > b.left && b.bottom > b.top) ctx->CopySubresourceRegion(tex.Get(), 0, b.left, b.top, 0, frame.Get(), 0, &b);
+                }
+            } else ctx->CopySubresourceRegion(tex.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
         } else {
             // 8-bit source, or a size that differs from ours (rotated/scaled output, also while compensating, where the
             // self-refraction removal can't line up): stretch into our texture in a full-screen pass
@@ -189,7 +214,7 @@ bool DesktopCapture::Update() {
             ctx->CopyResource(staging_.Get(), frame.Get());
             if (!sdrCb_) MakeConstant(16, sdrCb_);
             auto& cb = sdrCb_;
-            float c[4] = {g_captureSdrScale, 0, 0, 0};
+            float c[4] = {g_captureSdrScale, (float)rotation_, 0, 0};
             Upload(cb.Get(), c, sizeof c);
             D3D11_VIEWPORT vp{0, 0, (float)w_, (float)h_, 0, 1};
             ctx->RSSetViewports(1, &vp);
@@ -198,20 +223,26 @@ bool DesktopCapture::Update() {
             ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx->IASetInputLayout(nullptr);
             ctx->VSSetShader(g_gpu.VS("fullscreen.hlsl", "VS"), nullptr, 0);
-            ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", fp16 ? "PS_Copy" : "PS_SrgbToLinear"), nullptr, 0);
+            ctx->PSSetShader(g_gpu.PS("fullscreen.hlsl", fp16 ? "PS_CaptureCopy" : "PS_CaptureSrgb"), nullptr, 0);
             ctx->PSSetShaderResources(0, 1, stagingSrv_.GetAddressOf());
-            ctx->PSSetSamplers(0, 1, g_gpu.pointClamp.GetAddressOf());
+            // a scaled source (other resolution) is filtered; a same-size one is taken texel for texel
+            bool scaled = rotation_ % 2 ? ((int)fd.Height != w_ || (int)fd.Width != h_) : ((int)fd.Width != w_ || (int)fd.Height != h_);
+            ctx->PSSetSamplers(0, 1, scaled ? g_gpu.linearClamp.GetAddressOf() : g_gpu.pointClamp.GetAddressOf());
             ctx->PSSetConstantBuffers(0, 1, cb.GetAddressOf());
             ctx->Draw(3, 0);
             ID3D11ShaderResourceView* nul = nullptr;
             ctx->PSSetShaderResources(0, 1, &nul);
             ctx->OMSetRenderTargets(0, nullptr, nullptr);
         }
-        ctx->GenerateMips(srv.Get());
+        mipsDirty = true;   // made in EnsureMips, only if the capture itself is sampled this frame
         changed = true;
     }
     dup_->ReleaseFrame();
     return changed;
+}
+
+void DesktopCapture::EnsureMips() {
+    if (mipsDirty && srv) { g_gpu.ctx->GenerateMips(srv.Get()); mipsDirty = false; }
 }
 
 void DesktopCapture::Release() {

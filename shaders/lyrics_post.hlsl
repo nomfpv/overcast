@@ -79,10 +79,17 @@ float4 PS_Composite(VOut i) : SV_Target {
     float2 off = (dir / max(rDist, 1e-4)) * (rDist * gChroma * 0.010) * float2(1.0 / aspect, 1) + float2(gChroma * 0.0012, 0);
     float4 core = gA.SampleLevel(gLin, uv, 0);
     if (gChroma > 0.001) {
-        float4 r = gA.SampleLevel(gLin, uv + off, 0), b = gA.SampleLevel(gLin, uv - off, 0);
-        float rShare = saturate(r.r / max(max(r.r, max(r.g, r.b)), 1e-4));
-        float bShare = saturate(b.b / max(max(b.r, max(b.g, b.b)), 1e-4));
-        core = float4(r.r, core.g, b.b, max(core.a, max(r.a * rShare, b.a * bShare) * 0.85));
+        // spectral split: five taps across the offset, each weighted by its own slice of the spectrum (red outward,
+        // through yellow and green, to blue inward), so the fringe is a smooth rainbow edge instead of three clones
+        static const float3 kW[5] = {float3(0.62, 0.0, 0.0), float3(0.38, 0.30, 0.0), float3(0.0, 0.40, 0.0), float3(0.0, 0.30, 0.38), float3(0.0, 0.0, 0.62)};
+        float3 rgb = 0; float aa = core.a;
+        [unroll] for (int c = 0; c < 5; c++) {
+            float4 s5 = gA.SampleLevel(gLin, uv + off * (1 - c * 0.5), 0);
+            rgb += s5.rgb * kW[c];
+            float share = dot(s5.rgb, kW[c]) / max(dot(s5.rgb, 1.0) * 0.62, 1e-4);
+            aa = max(aa, s5.a * saturate(share) * 0.85);
+        }
+        core = float4(rgb, aa);
     }
     // per-letter motion blur: a few taps along the letter's own velocity, only where it moves fast. The sub-frame draws
     // already smear a word; this closes the gaps between their copies and blurs each letter by how fast it really goes.
@@ -124,10 +131,19 @@ float4 PS_Composite(VOut i) : SV_Target {
                 float2 duv = gDepthDir * gDepth / gRes;
                 float cov = gC.SampleLevel(gLin, uv, 0).a + gC.SampleLevel(gLin, uv - duv * 0.5, 0).a;
                 if (cov > 0.002) {
+                    float fPrev = 0;
                     [loop] for (int k = 1; k <= 12; k++) {
                         float f = k / 12.0;
                         float4 sp = gA.SampleLevel(gLin, uv - duv * f, 0);
                         if (sp.a > 0.4) {
+                            // refine where the face edge really is between the last two steps (no stair-steps on the sides)
+                            float lo = fPrev, hi = f;
+                            [unroll] for (int it = 0; it < 4; it++) {
+                                float mid = (lo + hi) * 0.5;
+                                if (gA.SampleLevel(gLin, uv - duv * mid, 0).a > 0.4) hi = mid; else lo = mid;
+                            }
+                            f = hi;
+                            sp = gA.SampleLevel(gLin, uv - duv * f, 0);
                             float wa = saturate((sp.a - 0.3) * 2.0);
                             float3 base = sp.rgb / sp.a;
                             float lum = dot(base, float3(0.2126, 0.7152, 0.0722));
@@ -137,6 +153,7 @@ float4 PS_Composite(VOut i) : SV_Target {
                             wall = float4(base * shade * wa, wa);
                             break;
                         }
+                        fPrev = f;
                     }
                 }
             }
@@ -157,12 +174,16 @@ float4 PS_Composite(VOut i) : SV_Target {
     float3 bloom = gDVal * gGlow * (1 + gFlash * 2.5);
     // light streaks: the bloom of the bright parts smeared sideways (anamorphic), 7 taps a side that widen
     if (gStreak > 0.004) {
+        // twelve taps a side, spaced evenly in a growing curve and shifted per pixel by a hash, so the streak reads as one
+        // smooth smear (the old wide fixed steps left a row of beads); the wide blur level keeps it soft
         float3 sk = 0;
-        [unroll] for (int k = 0; k < 7; k++) {
-            float o = 0.006 * pow(1.55, k), w = exp(-0.42 * k);
+        float jit = Hash(floor(uv * gRes)) ;
+        [unroll] for (int k = 0; k < 12; k++) {
+            float u = (k + jit) / 12.0;
+            float o = 0.085 * u * u + 0.002, w = exp(-3.2 * u);
             sk += (gC.SampleLevel(gLin, uv + float2(o, 0), 0).rgb + gC.SampleLevel(gLin, uv - float2(o, 0), 0).rgb) * w;
         }
-        bloom += sk * 0.22 * gStreak * gGlow;
+        bloom += sk * 0.13 * gStreak * gGlow;
     }
     // afterglow: what is left in the trail beyond this frame's own glow (reuses gDVal)
     if (gTrail > 0.01) bloom += max(0, gE.SampleLevel(gLin, uv, 0).rgb - gDVal) * gTrail * 1.1;

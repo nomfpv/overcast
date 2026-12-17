@@ -28,6 +28,7 @@ Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$stage\sounds" | Out-Null
 Copy-Item "$build\overcast.exe" $stage
 Copy-Item "$build\shaders" "$stage\shaders" -Recurse
+Copy-Item "$build\fonts" "$stage\fonts" -Recurse
 Copy-Item "$root\sounds\README.txt" "$stage\sounds"
 Copy-Item "$root\LICENSE" "$stage\LICENSE.txt"
 Compress-Archive -Path "$stage\*" -DestinationPath "$root\build\package\overcast-$version-portable.zip" -Force

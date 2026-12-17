@@ -5,6 +5,8 @@
 #include <functional>
 #include <future>
 #include "glass_sim.h"
+#include "fluid.h"
+#include <array>
 #include "snowman.h"
 
 // Shared sky state for all monitors: wind, gusts, lightning and smoothed parameters.
@@ -15,6 +17,7 @@ struct Strike {
     float distance = 0.5f;   // 0 = overhead, 1 = far away
     uint32_t seed = 1;
     float strength = 1;      // music strikes: tied to how hard the hit was
+    double vx = 0, vy = 0, vAt = -100;   // where its light is, in virtual-desktop px (set by the monitor that draws it)
 };
 
 class Sky {
@@ -24,6 +27,7 @@ public:
     Settings eff;                              // smoothed settings (presets crossfade)
     float windNow = 0;                         // signed, includes gusts
     double time = 0;                           // double: never freezes after 18 hours at 280 Hz
+    bool hasSnowLedges = false;                // snow is falling or still lies on the ledges: gates icon scans, icicles, snow bursts
     float snowWet = 0;                         // 0 = dry snow, 1 = rain-soaked slush (drives snow->rain melt animation)
     double rainPhase = 0;                      // integrated phase for letter beads (no strobe on rain changes)
     double hazeOff = 0;                        // integrated wind advection for haze banks (no jump at wind == 0)
@@ -37,6 +41,8 @@ public:
     float musicSill = 0, musicBass = 0;        // sill ripple and glass-drop pulses on kicks, decay
     float musicFog = 1, musicLight = 1;        // fog-bank density and lyric-light multipliers
     double pulseAt = -100; float pulseStr = 0; // a pressure wave across the pane (drops, hard kicks)
+    int squeegeeSerial = 0;                    // hotkey: a blade sweeps the pane clear, left to right
+    double stormUntil = -1;                    // hotkey: a summoned thunderstorm rolls over the preset until then
     int clearSerial = 0;                       // hotkey: wipe the drops and fog off the glass (each monitor applies it once)
     float shake = 0; int shakeSerial = 0;      // the pane shudders on drops (each monitor applies it once)
     float lookTint[3] = {1, 1, 1}, boltTint[3] = {1, 1, 1};   // the song's colours on the weather's light (eased)
@@ -51,6 +57,7 @@ public:
     float dayTint[3] = {1, 1, 1};              // colour of the weather's light by time of day (eased)
     float beat = 0; int beatCount = 0;         // the kick drum for the snowmen: jumps on each kick, decays (any music)
 private:
+    double lastSnowAt_ = -1e9;
     double nextStrike_ = 3;
     Rng rng_;
     float musicEnergy_ = 0, musicGust_ = 0, musicLevel_ = 0, musicSlow_ = 0, musicVocal_ = 0;
@@ -99,6 +106,7 @@ struct GlassCB {
     float opacity, shade, haze, dropAlpha;     // particle opacity, drop depth shading, air haze, drop coverage
     float groundY, reflect, scoopHover, showInCap;   // wet sill, snow scoop hover, show-in-capture guard
     float reflectK, parallax[2], hdrPeak;            // reflection strength, cursor depth parallax & HDR peak headroom
+    float hdrPeakAbs, hdrFullAbs, hdrOn, oled;       // the panel's peak and full-frame white in scRGB units (0 = unknown)
 };
 static_assert(sizeof(GlassCB) % 16 == 0);
 
@@ -119,6 +127,7 @@ constexpr int kMaxWinRects = 32;
 struct WinCB {
     uint32_t count = 0; float shadow = 0, depth = 0, foggedLyrics = 0;
     float rect[kMaxWinRects][4];
+    float sandwich, pad[3];   // 3D storm depth: far rain and snow go behind the front window
 };
 static_assert(sizeof(WinCB) % 16 == 0);
 
@@ -129,7 +138,13 @@ struct SkyCB {
     float fogWarm, night, twilight, fogOff;
     float nightCol[3]; float morning;
     float hailAmt, hailSize; uint32_t hailActive; float clouds;
-    float sunCol[3]; float pad2;
+    float sunCol[3]; float aurora;
+    float ambilight, monX, monY, sunPulse;   // monX/Y: this monitor's place on the virtual desktop (clouds, fog and aurora run across bezels); sunPulse: the music in the light
+    float ambiRect[4];
+    float occRect[4];                        // the sun's occlusion map covers this px rect (x0, y0, x1, y1): the screen and the way to the sun
+    float rayDark, motes, burst, antisolar;  // god rays: shade between the beams, dust in them, the sun's star, the beams meeting opposite
+    float sunThetaCenter, sunHalfSpan, sunRMax, penumbraScale;   // polar transmittance sector & PCSS penumbra scale
+    float cloudSigma, nearSigma, nearDecay, sunBreak;            // Beer-Lambert optical depths & dense-cloud gap carve
 };
 static_assert(sizeof(SkyCB) % 16 == 0);
 
@@ -194,10 +209,31 @@ private:
 
     ComPtr<ID3D11Buffer> winCb_, splatCb_;
     std::vector<SnowSplat> splats_;
+    std::vector<std::array<float, 4>> pendingSplash_;
+    bool pileWork_ = true;
+    int squeegeeSeen_ = 0; double squeegeeAt_ = -1; float squeegeeX_ = 0;
+    ComPtr<ID3D11Texture2D> frostTex_[2]; ComPtr<ID3D11ShaderResourceView> frostSrv_[2]; ComPtr<ID3D11RenderTargetView> frostRtv_[2];
+    float frostBakedReach_ = -1;
+    // god rays: half-res 2-channel occlusion (R clouds, G lyrics+leaves) and 1024x128 polar transmittance
+    ComPtr<ID3D11Texture2D> sunOccTex_, sunPolarRaw_, sunPolarTex_;
+    ComPtr<ID3D11ShaderResourceView> sunOccSrv_, sunPolarRawSrv_, sunPolarSrv_;
+    ComPtr<ID3D11UnorderedAccessView> sunPolarRawUav_, sunPolarUav_;
+    ComPtr<ID3D11RenderTargetView> sunOccRtv_;
+    int sunOccW_ = 0, sunOccH_ = 0;
+    FluidWind fluid_; ComPtr<ID3D11Texture2D> fluidTex_; ComPtr<ID3D11ShaderResourceView> fluidSrv_;
+    double fluidBolt_ = -1, fluidPulse_ = -1; bool fluidZeroed_ = false;
+    RECT fluidFg_{}; bool fluidFgInit_ = false;
+    uint32_t sungSeen_ = 0;   // Fogged Glass: words sung onto the pane shed drops   // the front window last frame: dragging it pushes the air
+    float panelPeakNits_ = 0, panelFullNits_ = 0; bool panelOled_ = false;
+public:
+    void SetPanel(float peak, float full, bool oled) { panelPeakNits_ = peak; panelFullNits_ = full; panelOled_ = oled; }
+private:          // piles to settle and draw this frame
+    double debrisUntil_ = 0;        // the debris pass runs until this sky time after the last burst   // AddSplat splashes, applied after the glass step joins
     double thunderFor_ = -1, thunderAt_ = -1;   // thunder shaking the pane: which strike was seen, when its sound arrives
     float thunderStr_ = 0, thunderKick_ = 0;
     ComPtr<ID3D11Buffer> cb_, glassCb_, shedCb_;
-    ComPtr<ID3D11Buffer> skyCb_, hailBuf_;                    // hail, sun, fog, time of day
+    ComPtr<ID3D11Buffer> skyCb_, hailBuf_;
+    ComPtr<ID3D11Buffer> leafBuf_, leafCb_; ComPtr<ID3D11ShaderResourceView> leafSrv_; ComPtr<ID3D11UnorderedAccessView> leafUav_; int leafDrain_ = 0;                    // hail, sun, fog, time of day
     ComPtr<ID3D11ShaderResourceView> hailSrv_;
     ComPtr<ID3D11UnorderedAccessView> hailUav_;
     float hailDrain_ = 0;                                     // seconds left to let the last hail fall and melt after it stops
@@ -246,7 +282,7 @@ private:
     int capCur_ = 0, qw_ = 0, qh_ = 0;
     bool fxReady_ = false, boltDrawn_ = false;
     // GPU timing for snapshot runs (timestamp queries, read a few frames late)
-    static constexpr int kProf = 13;   // per-pass GPU timing: capture, lyric layer, sim, field+fog, lyric scene, shafts+bolt, composite, piles, rain, snow, hail, sky
+    static constexpr int kProf = 14;   // per-pass GPU timing: capture, lyric layer, sim, field+fog, lyric scene, shafts+bolt, composite, piles, rain, snow, hail, sky
     static constexpr int kProfRing = 4;   // frames of timestamp queries in flight
     ComPtr<ID3D11Query> tDisjoint_[kProfRing], tStamp_[kProfRing][kProf + 1];
     int tFrame_ = 0, tCount_ = 0, tk_ = 0;
@@ -277,13 +313,14 @@ private:
 };
 
 constexpr int kMaxHail = 8192;
+constexpr int kMaxLeaves = 1024;
 constexpr int kMaxRain = 40000;
 constexpr int kMaxSnow = 24000;
 constexpr int kMaxDebris = 4096;
 constexpr int kMaxFrag = 4096;       // letters-to-dust particles
 constexpr int kMaxDropInst = 16384;
 constexpr int kMaxStamps = 8192;
-constexpr int kMaxBolt = 512;
+constexpr int kMaxBolt = 2048;
 constexpr int kMaxSnowEdits = 64;
 constexpr int kMaxSnowBursts = 64;
 constexpr int kMaxSnowmen = 32;

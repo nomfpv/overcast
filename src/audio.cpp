@@ -7,6 +7,7 @@
 #include "common.h"
 #include <filesystem>
 #include <map>
+#include <future>
 
 namespace audio {
 namespace {
@@ -17,66 +18,93 @@ bool g_ok = false;
 Rng g_rng;
 std::map<std::string, std::vector<std::string>> g_files; // category -> files
 
+// Opening a stream reads and decodes the file's start (and seeks into long takes): tens of ms of disk work. It runs
+// on a worker; the sound starts on the frame after it is ready.
+struct Loaded { ma_sound* snd = nullptr; float len = 0, offset = 0; };
+Loaded LoadStream(const std::string& file, float frac, float minLen, float keepTail) {
+    Loaded r;
+    auto* snd = new ma_sound;
+    if (ma_sound_init_from_file(&g_engine, file.c_str(), MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, nullptr, nullptr, snd) != MA_SUCCESS) {
+        delete snd;
+        return r;
+    }
+    ma_sound_get_length_in_seconds(snd, &r.len);
+    if (r.len > minLen) {
+        r.offset = frac * (r.len - keepTail);
+        ma_uint32 sr = 0;
+        if (ma_sound_get_data_format(snd, nullptr, nullptr, &sr, nullptr, 0) != MA_SUCCESS || sr == 0) sr = ma_engine_get_sample_rate(&g_engine);
+        ma_sound_seek_to_pcm_frame(snd, (ma_uint64)(r.offset * sr));
+    }
+    r.snd = snd;
+    return r;
+}
+void FreeSound(ma_sound* s) { if (s) { ma_sound_uninit(s); delete s; } }
+
 // A bed plays one recording on loop and crossfades into another (or another spot) before it ends,
 // so a few minutes of material never audibly repeat.
 struct Bed {
     std::string category;
-    ma_sound voices[2]{};
-    bool live[2] = {false, false};
+    ma_sound* voices[2]{};
     float gain[2] = {0, 0};
     int cur = -1;
     float level = 0;        // target loudness 0..1 from the weather
     float mix = 1;          // the rain / wind volume slider: applied at once, not smoothed
     float smooth = 0;
     double startedAt = 0, length = 0;
+    std::future<Loaded> pend;   // a take being opened on a worker
+    int pendSlot = -1;
+    double retryAt = 0;         // a take that would not open is not tried again every frame
 
-    bool Start(int slot) {
+    bool live(int i) const { return voices[i] != nullptr; }
+    void Request(int slot) {
+        if (pend.valid() || NowSeconds() < retryAt) return;
         auto it = g_files.find(category);
-        if (it == g_files.end() || it->second.empty()) return false;
-        if (live[slot]) { ma_sound_uninit(&voices[slot]); live[slot] = false; }
-        const std::string& f = it->second[g_rng.Next() % it->second.size()];
-        if (ma_sound_init_from_file(&g_engine, f.c_str(), MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, nullptr, nullptr, &voices[slot]) != MA_SUCCESS)
-            return false;
-        float len = 0;
-        ma_sound_get_length_in_seconds(&voices[slot], &len);
-        float offset = len > 60 ? g_rng.Range(0, len - 40) : 0;
-        if (offset > 0) {
-            ma_uint32 sr = 0;
-            if (ma_sound_get_data_format(&voices[slot], nullptr, nullptr, &sr, nullptr, 0) != MA_SUCCESS || sr == 0)
-                sr = ma_engine_get_sample_rate(&g_engine);
-            ma_sound_seek_to_pcm_frame(&voices[slot], (ma_uint64)(offset * sr));
-        }
-        ma_sound_set_looping(&voices[slot], MA_TRUE);
-        ma_sound_set_volume(&voices[slot], 0);
-        ma_sound_start(&voices[slot]);
-        live[slot] = true;
+        if (it == g_files.end() || it->second.empty()) { retryAt = NowSeconds() + 5.0; return; }
+        std::string f = it->second[g_rng.Next() % it->second.size()];
+        float frac = g_rng.F();
+        pend = std::async(std::launch::async, [f, frac] { return LoadStream(f, frac, 60, 40); });
+        pendSlot = slot;
+    }
+    void Poll(bool audible) {
+        if (!pend.valid() || pend.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        Loaded r = pend.get();
+        if (!r.snd) { retryAt = NowSeconds() + 5.0; if (cur < 0) startedAt = NowSeconds(); return; }
+        if (!audible) { FreeSound(r.snd); return; }
+        int slot = pendSlot;
+        FreeSound(voices[slot]);
+        voices[slot] = r.snd;
+        ma_sound_set_looping(r.snd, MA_TRUE);
+        ma_sound_set_volume(r.snd, 0);
+        ma_sound_start(r.snd);
         gain[slot] = 0;
+        cur = slot;
         startedAt = NowSeconds();
-        length = std::max(20.0, (double)(len - offset) - 6.0);
-        return true;
+        length = std::max(20.0, (double)(r.len - r.offset) - 6.0);
+    }
+    void Stop() {
+        if (pend.valid()) { Loaded r = pend.get(); FreeSound(r.snd); }
+        for (int i = 0; i < 2; i++) { FreeSound(voices[i]); voices[i] = nullptr; }
+        cur = -1;
     }
 
     void Update(float master, double dt) {
         smooth = Approach(smooth, level, 0.8f, (float)dt);
         bool audible = smooth * mix * master > 0.002f;
+        Poll(audible);
         if (!audible) {
-            for (int i = 0; i < 2; i++) if (live[i]) { ma_sound_uninit(&voices[i]); live[i] = false; }
+            for (int i = 0; i < 2; i++) { FreeSound(voices[i]); voices[i] = nullptr; }
             cur = -1;
             return;
         }
-        if (cur < 0) { cur = 0; if (!Start(0)) return; gain[0] = 0; }
+        if (cur < 0) { Request(0); return; }
         // begin a crossfade before the current take runs out
-        if (NowSeconds() - startedAt > length) {
-            int nxt = 1 - cur;
-            if (Start(nxt)) cur = nxt;
-            else startedAt = NowSeconds();
-        }
+        if (NowSeconds() - startedAt > length) Request(1 - cur);
         for (int i = 0; i < 2; i++) {
-            if (!live[i]) continue;
+            if (!live(i)) continue;
             float target = i == cur ? 1.0f : 0.0f;
             gain[i] = Approach(gain[i], target, 0.5f, (float)dt);
-            ma_sound_set_volume(&voices[i], gain[i] * smooth * mix * master);
-            if (i != cur && gain[i] < 0.002f) { ma_sound_uninit(&voices[i]); live[i] = false; }
+            ma_sound_set_volume(voices[i], gain[i] * smooth * mix * master);
+            if (i != cur && gain[i] < 0.002f) { FreeSound(voices[i]); voices[i] = nullptr; }
         }
     }
 };
@@ -91,8 +119,11 @@ struct SynthShot {
     ma_sound snd{};
     ma_audio_buffer buf{};
     std::vector<float> pcm;
+    float vol = 1;          // before the master volume (applied live, so muting silences shots already playing)
     bool active = false;
 };
+struct ThunderPrep { std::future<Loaded> f; PendingThunder pt; };
+std::vector<ThunderPrep> g_thunderPrep;
 std::vector<std::unique_ptr<SynthShot>> g_synthShots;
 struct ShotInfo { double start = 0; double cutAfter = 0; float baseScale = 1.0f; bool fading = false; };
 std::map<ma_sound*, ShotInfo> g_shotStart;
@@ -149,6 +180,7 @@ static void PlaySynthPcm(std::vector<float>&& pcm, float vol, float pan) {
         ma_audio_buffer_uninit(&sh->buf);
         return;
     }
+    sh->vol = vol;
     ma_sound_set_volume(&sh->snd, vol * g_master);
     ma_sound_set_pan(&sh->snd, std::clamp(pan, -0.85f, 0.85f));
     ma_sound_start(&sh->snd);
@@ -198,21 +230,15 @@ static void PlayThunder(const PendingThunder& pt) {
     auto it = g_files.find(cat);
     if (it == g_files.end() || it->second.empty()) it = g_files.find("thunder_roll");
     if (it == g_files.end() || it->second.empty()) return;
-    auto* snd = new ma_sound;
-    if (ma_sound_init_from_file(&g_engine, it->second[g_rng.Next() % it->second.size()].c_str(),
-                                MA_SOUND_FLAG_STREAM | MA_SOUND_FLAG_NO_SPATIALIZATION, nullptr, nullptr, snd) != MA_SUCCESS) {
-        delete snd;
-        return;
-    }
-    float len = 0;
-    ma_sound_get_length_in_seconds(snd, &len);
-    // long takes ("thunder claps" recordings) start at a random point (using the file's native sample rate)
-    if (len > 40) {
-        ma_uint32 sr = 0;
-        if (ma_sound_get_data_format(snd, nullptr, nullptr, &sr, nullptr, 0) != MA_SUCCESS || sr == 0)
-            sr = ma_engine_get_sample_rate(&g_engine);
-        ma_sound_seek_to_pcm_frame(snd, (ma_uint64)(g_rng.Range(0, len - 25) * sr));
-    }
+    std::string f = it->second[g_rng.Next() % it->second.size()];
+    float frac = g_rng.F();
+    // long takes ("thunder claps" recordings) start at a random point; opened on a worker
+    g_thunderPrep.push_back({std::async(std::launch::async, [f, frac] { return LoadStream(f, frac, 40, 25); }), pt});
+}
+
+static void StartThunder(const Loaded& r, const PendingThunder& pt) {
+    ma_sound* snd = r.snd;
+    float distance = pt.distance, len = r.len;
     float baseScale = (1.0f - distance * 0.55f) * std::clamp(0.75f + pt.strength * 0.35f, 0.6f, 1.15f);
     float vol = g_master * g_thunderGain * baseScale;
     ma_sound_set_volume(snd, vol);
@@ -248,7 +274,7 @@ void Update(const Settings& user, const Settings& e, double dt, bool paused) {
     for (auto& b : g_beds) {
         b.Update(g_master, dt);
         if (b.category.rfind("wind_", 0) == 0 || b.category == "blizzard") {
-            for (int vi = 0; vi < 2; vi++) if (b.live[vi]) ma_sound_set_pitch(&b.voices[vi], gustPitch);
+            for (int vi = 0; vi < 2; vi++) if (b.live(vi)) ma_sound_set_pitch(b.voices[vi], gustPitch);
         }
     }
     for (size_t i = 0; i < g_synthShots.size();) {
@@ -256,7 +282,14 @@ void Update(const Settings& user, const Settings& e, double dt, bool paused) {
         if (!sh->active || !ma_sound_is_playing(&sh->snd) || ma_sound_at_end(&sh->snd)) {
             if (sh->active) { ma_sound_uninit(&sh->snd); ma_audio_buffer_uninit(&sh->buf); }
             g_synthShots.erase(g_synthShots.begin() + i);
-        } else i++;
+        } else { ma_sound_set_volume(&sh->snd, sh->vol * g_master); i++; }
+    }
+    for (size_t i = 0; i < g_thunderPrep.size();) {
+        auto& tp = g_thunderPrep[i];
+        if (tp.f.wait_for(std::chrono::seconds(0)) != std::future_status::ready) { i++; continue; }
+        Loaded r = tp.f.get();
+        if (r.snd) { if (g_master > 0 && g_thunderGain > 0.002f) StartThunder(r, tp.pt); else FreeSound(r.snd); }
+        g_thunderPrep.erase(g_thunderPrep.begin() + i);
     }
 
     double now = NowSeconds();
@@ -292,7 +325,9 @@ void Update(const Settings& user, const Settings& e, double dt, bool paused) {
 
 void Shutdown() {
     if (!g_ok) return;
-    for (auto& b : g_beds) for (int i = 0; i < 2; i++) if (b.live[i]) { ma_sound_uninit(&b.voices[i]); b.live[i] = false; }
+    for (auto& b : g_beds) b.Stop();
+    for (auto& tp : g_thunderPrep) { Loaded r = tp.f.get(); FreeSound(r.snd); }
+    g_thunderPrep.clear();
     for (auto* s : g_oneShots) { ma_sound_uninit(s); delete s; }
     for (auto& sh : g_synthShots) if (sh->active) { ma_sound_uninit(&sh->snd); ma_audio_buffer_uninit(&sh->buf); }
     g_synthShots.clear();

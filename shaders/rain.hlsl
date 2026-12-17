@@ -1,4 +1,5 @@
 #include "common.hlsli"
+#include "sky.hlsli"
 #include "lyricfx.hlsli"
 
 RWStructuredBuffer<Particle> gRainRW : register(u0);
@@ -39,6 +40,21 @@ void Spawn(uint id, inout Particle q, bool fresh) {
     q.p.w = 0;
     float speed = lerp(900, 2500, gRainSpeed) * gDpi * lerp(1.0, 0.42, z) * (0.88 + 0.24 * Rand(s));
     q.v = float4(gWind * speed * 0.42, speed, 0, asfloat(s));
+    // window-corner waterfalls: in steady rain the water gathering on a window's top runs off its ends, so a few
+    // drops start at a corner instead of the sky; one after another they draw a thin falling stream
+    if (!fresh && gRoofs > 0.5 && gSpanCount > 1 && gRain > 0.3 && Rand(s) < 0.035 * saturate((gRain - 0.3) * 2.5)) {
+        uint k = 1 + Hash(s) % (gSpanCount - 1);
+        Span sp = gSpans[k];
+        if (sp.slot > 0 && sp.slot < 56 && sp.x1 - sp.x0 > 80 * gDpi && sp.y > 40 * gDpi) {
+            // the downwind end gets most of it
+            bool right = Rand(s) < (gWind >= 0 ? 0.7 : 0.3);
+            q.p.x = right ? sp.x1 + 1.5 * gDpi : sp.x0 - 1.5 * gDpi;
+            q.p.y = sp.y + 1;
+            q.p.z = 0.3;
+            float sp0 = lerp(380, 620, Rand(s)) * gDpi;
+            q.v = float4((right ? 1 : -1) * 22 * gDpi + gWind * 40 * gDpi, sp0, 0, asfloat(s));
+        }
+    }
 }
 
 [numthreads(256, 1, 1)]
@@ -62,7 +78,11 @@ void CS_Rain(uint id : SV_DispatchThreadID) {
     }
 
     float speed = q.v.y;
-    q.v.x = lerp(q.v.x, gWind * speed * 0.42, saturate(gDt * 2.5));
+    // gusts travel across the screen as swirling curtains: divergence-free curl noise drifting with the wind
+    float2 gq = float2(q.p.x / (560 * gDpi) - gTime * 0.30 * (gWind >= 0 ? 1 : -1), q.p.y / (420 * gDpi) - gTime * 0.18);
+    float swirl = CurlNoise2D(gq).x + 0.5 * CurlNoise2D(gq * 2.3 + 5.1).x;
+    float gustX = swirl * (0.12 + abs(gWind) * 0.6) * speed * 0.16;
+    q.v.x = lerp(q.v.x, gWind * speed * 0.42 + gustX + FluidVel(q.p.xy).x * lerp(1.0, 0.4, q.p.z), saturate(gDt * 2.5));
     if (gCursorActive > 0.5) {
         float2 d = q.p.xy - gCursor;
         float r = 150 * gDpi, len = length(d);
@@ -83,8 +103,11 @@ void CS_Rain(uint id : SV_DispatchThreadID) {
             if (FxOcc(cur) > kSolid && FxA(cur) > kSolid) {
                 float2 a = prev, b = cur;
                 [unroll] for (int it = 0; it < 4; it++) { float2 m = (a + b) * 0.5; if (FxA(m) > kSolid) b = m; else a = m; }
+                // a thin stroke lets the drop fall on past it (it used to vanish there, and half of all hits vanished
+                // too: rain looked cut off by an invisible line); everything else lands and splashes on the word
                 bool thin = FxA(b + float2(0, 7 * gDpi)) < kSolid;
-                if (gSplashes < 0.01 || thin || (Hash(asuint(q.v.w)) & 1)) {
+                if (thin) { prev = cur; continue; }
+                if (gSplashes < 0.01) {
                     if (active) Spawn(id, q, false); else { q.v.z = -1; q.p.y = -1e5; }
                 } else {
                     q.p.xy = a;
@@ -107,6 +130,7 @@ void CS_Rain(uint id : SV_DispatchThreadID) {
         Span sp = gSpans[k];
         if (k > 0 && gRoofs < 0.5) break;
         if (k > 0 && gHasLyrics > 0.5 && q.p.z < 0.35) continue;
+        if (k > 0 && q.p.z > 0.55) continue;   // near drops fall in front of the windows: they pass by instead of vanishing on a ledge they are not near
         float dy = max(np.y - q.p.y, 1e-3);
         int col = (int)((np.x - sp.originX) * 0.5);
         float sh = RainPileAt(sp.slot, col);
@@ -128,7 +152,7 @@ void CS_Rain(uint id : SV_DispatchThreadID) {
             // Rain actively melts snow piles where drops hit, carving subtle craters & slush spray
             MeltSnowAt(hitSlot, hitCol, lerp(0.85, 0.25, q.p.z) * gDpi);
         }
-        if (q.p.z > 0.55 || gSplashes < 0.01) {
+        if (gSplashes < 0.01) {
             if (active) Spawn(id, q, false); else { q.v.z = -1; q.p.y = -1e5; }
             gRainRW[id] = q;
             return;
@@ -191,7 +215,7 @@ VOut VS_Rain(uint vid : SV_VertexID, uint iid : SV_InstanceID) {
     return o;
 }
 
-float4 PS_Rain(VOut i) : SV_Target {
+float4 RainBody(VOut i) {
     float z = i.info.x;
     float2 uv = i.pos.xy / gScreen;
     float3 c;
@@ -201,7 +225,7 @@ float4 PS_Rain(VOut i) : SV_Target {
         float2 refOff = nearRef > 0.01 ? float2(i.uv.x * 0.0055, 0.0022) * nearRef : float2(0, 0);
         float3 bg = gDesk.SampleLevel(gLinear, saturate(uv + refOff), lerp(3.0, 0.8, nearRef)).rgb;
         float3 sky = gDesk.SampleLevel(gLinear, float2(uv.x, 0.12), 7).rgb;
-        c = lerp(bg, max(sky, bg), lerp(0.5, 0.22, nearRef)) * lerp(1.25, 1.42, nearRef) + gPaperWhite * (0.06 + 0.08 * nearRef * abs(i.uv.x)) * gLookTint;
+        c = lerp(bg, max(sky, bg), lerp(0.3, 0.15, nearRef)) * lerp(1.2, 1.4, nearRef) + gPaperWhite * (0.035 + 0.08 * nearRef * abs(i.uv.x)) * gLookTint;   // less grey wash: the streak is the scene behind, brightened
     } else {
         c = gPaperWhite * 0.6 * gLookTint;
     }
@@ -211,10 +235,20 @@ float4 PS_Rain(VOut i) : SV_Target {
     float hide = z > 0.06 ? 1 - saturate(FxA(i.pos.xy)) : 1;
     hide *= lerp(0.15, 1.0, FocusClearMask(i.pos.xy));
     if (i.info.y < 0.5) {
-        float across = exp(-i.uv.x * i.uv.x * 2.5);
-        float along = smoothstep(0.0, 0.8, i.uv.y) * (1 - smoothstep(0.9, 1.0, i.uv.y) * 0.6);
-        float a = lerp(0.20, 0.06, z) * across * along * gOpacity * hide;
-        c *= 1 + 0.35 * smoothstep(0.75, 1.0, i.uv.y) * (1 - z);   // the head of the drop catches the light
+        // a falling drop photographed over a frame: a thin water cylinder (bright rims where it refracts the light,
+        // a clearer core), soft at both ends, flickering along its length because the drop wobbles as it falls;
+        // not a painted gradient with a glowing head
+        float x2 = i.uv.x * i.uv.x;
+        float body = pow(saturate(1 - x2), 1.5);
+        float rim = smoothstep(0.15, 0.6, x2) * body;
+        float along = smoothstep(0.0, 0.35, i.uv.y) * smoothstep(1.0, 0.82, i.uv.y);
+        float wob = 0.75 + 0.25 * sin(i.uv.y * (9 + (i.seed & 7)) + (i.seed >> 3) * 0.37);
+        float a = lerp(0.22, 0.05, z) * (0.55 * body + 0.6 * rim) * along * wob * gOpacity * hide;
+        c *= 0.9 + 0.5 * rim;
+        if (gSun > 0.003) {
+            float sunLit = SampleSunPolar(i.pos.xy).penumbra;
+            c += lerp(gSunCol, float3(1.0, 0.98, 0.92), 0.35) * gPaperWhite * sunLit * gSun * lerp(0.95, 0.28, z) * (0.55 + 0.85 * rim);
+        }
         return float4(c * a, a);
     }
     // splash: a crown of droplets thrown up and falling back, plus a quick flat ring
@@ -247,3 +281,5 @@ float4 PS_Rain(VOut i) : SV_Target {
     }
     return float4(c * a, a);
 }
+
+float4 PS_Rain(VOut i) : SV_Target { return RainBody(i) * DepthSandwich(i.pos.xy, i.info.x); }

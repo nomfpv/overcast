@@ -1,5 +1,8 @@
 #pragma once
 #include "common.h"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 
 constexpr int kMaxSlots = 64;     // snow pile slots (0 = taskbar, 1..55 = windows, 56..63 = desktop icon rows)
 constexpr int kWindowSlots = 56;  // slots 1..55 belong to top-level windows
@@ -39,10 +42,21 @@ private:
     std::vector<ShedEvent> sheds_;
     std::vector<PloughEvent> ploughs_;
     std::vector<RECT> iconRects_;
-    double sinceIconScan_ = 2.0;
+    struct IconPack { LONG left, top; int slot, at, w, mon; };
+    std::vector<IconPack> iconPack_;
+    // the icon worker thread (shell COM, every 1.5 s while icons are wanted)
+    std::thread iconThread_;
+    std::mutex iconMu_;
+    std::condition_variable iconCv_;
+    bool iconQuit_ = false, iconWant_ = false;
+    std::vector<RECT> iconFound_;
+    int iconSerial_ = 0, iconSeen_ = 0;
+    double hookRetry_ = 0;
+    void IconWorker();
+    void StopIconWorker();
+    void PackIcons();
     HWND lastFg_{};
     int SlotFor(HWND h);
     void UpdateForeground();
-    void ScanDesktopIcons();
     double sinceScan_ = 0.1;   // time since the last full scan of the windows (the frames between reuse its result)
 };

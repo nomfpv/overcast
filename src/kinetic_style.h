@@ -34,6 +34,9 @@ struct Style {
     int align = AlAlternate; float size = 1, chorusSize = 1, tilt = 0;
     // texture and light
     float glow = 1, threshold = 1, chroma = 1, grain = 0.012f, shadow = 0.5f, scan = 0;
+    float depth = 0;       // 3D letters this look brings by itself (added to the user's slider)
+    float streak = 0.2f;   // anamorphic light streaks: on hero words and, a little, all the time
+    float chromaBase = 0;  // a spectral fringe that is always there (the rest comes on hits and flashes)
     bool echoes = true, labels = true, brackets = false, counter = false;
 };
 

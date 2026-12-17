@@ -9,6 +9,7 @@
 struct GlassParams {
     float rain = 0.5f, amount = 0.6f, dropSize = 1.0f, stickiness = 1.0f, slideSpeed = 1.0f, beads = 1.0f;
     float wind = 0.0f;
+    float gust = 0.0f;       // 0..1: a gust right now (sheets of rain sweep across the pane)
     float snow = 0.0f;       // falling snow: occasional near flakes melt onto the glass
     float frostMelt = 0.0f;  // 0..1: frost thawing into running meltwater drops around the edges
     float cursorX = -1e5f, cursorY = -1e5f;
@@ -25,6 +26,7 @@ public:
     void Finger(float x0, float y0, float x1, float y1, float radius, float water = 0);   // cursor wipe of the inner condensation
     void Splash(float x, float y, float strength, float radius);   // burst of water droplets (snowball splats, melt drips)
     void Clear();
+    void Sweep(float xFrom, float xTo, float tilt);   // squeegee blade from xFrom to xTo: drops under it ride along at its edge
     void Shake(float strength);   // the pane shudders (music drops): drops break loose and run, beads jitter
     void Thin(float keep);        // keep about this fraction of the water (the water setting was turned down)
     std::vector<DropInstance> drops;    // output for this frame
@@ -35,6 +37,7 @@ private:
         float x, y, r, vx, vy;
         float feedR, rcf, patience, stall, seed, grow, stretch, dirX, dirY, ou, beadAcc, nextBead, age;
         bool sliding, bead;
+        bool keep;   // left over after the rain (dry pane with water set): stays pinned and does not dry
     };
     std::vector<D> d_;
     int w_ = 0, h_ = 0;

@@ -1,6 +1,12 @@
 #include "tracker.h"
+float TestArg(const wchar_t* name, float def);
 #include <dwmapi.h>
 #include <commctrl.h>
+#include <shlobj.h>
+#include <exdisp.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
+using Microsoft::WRL::ComPtr;
 #include <atomic>
 #include <cctype>
 
@@ -53,7 +59,7 @@ bool Usable(HWND h, const std::vector<HWND>& own, RECT& out) {
 }
 }
 
-WindowTracker::~WindowTracker() { UnhookWindowEvents(); }
+WindowTracker::~WindowTracker() { StopIconWorker(); UnhookWindowEvents(); }
 
 int WindowTracker::SlotFor(HWND h) {
     for (int i = 1; i < kWindowSlots; i++) if (slots_[i].hwnd == h) return i;
@@ -61,6 +67,8 @@ int WindowTracker::SlotFor(HWND h) {
     return -1;
 }
 
+// Desktop icons through the documented shell interfaces (the desktop's folder view), on a worker thread: no memory
+// writes into explorer.exe (which security software flags as injection) and no cross-process calls on the render thread.
 static HWND FindDesktopListView() {
     HWND progman = FindWindowW(L"Progman", nullptr);
     HWND defView = progman ? FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) : nullptr;
@@ -76,53 +84,116 @@ static HWND FindDesktopListView() {
     return defView ? FindWindowExW(defView, nullptr, L"SysListView32", nullptr) : nullptr;
 }
 
-void WindowTracker::ScanDesktopIcons() {
-    iconRects_.clear();
+static bool QueryDesktopIcons(std::vector<RECT>& out) {
+    out.clear();
     HWND lv = FindDesktopListView();
-    if (!lv || !IsWindowVisible(lv)) return;
-    DWORD_PTR countRes = 0;
-    if (!SendMessageTimeoutW(lv, LVM_GETITEMCOUNT, 0, 0, SMTO_ABORTIFHUNG, 50, &countRes)) return;
-    int count = (int)std::min<DWORD_PTR>(countRes, 128);
-    if (count <= 0) return;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(lv, &pid);
-    if (!pid) return;
-    HANDLE proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
-    if (!proc) return;
-    void* mem = VirtualAllocEx(proc, nullptr, sizeof(RECT), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (mem) {
-        RECT lvRect{};
-        GetWindowRect(lv, &lvRect);
-        for (int i = 0; i < count; i++) {
-            RECT r{};
-            r.left = LVIR_ICON;
-            SIZE_T wr = 0, rd = 0;
-            if (!WriteProcessMemory(proc, mem, &r, sizeof r, &wr)) break;
-            DWORD_PTR ok = 0;
-            if (!SendMessageTimeoutW(lv, LVM_GETITEMRECT, (WPARAM)i, (LPARAM)mem, SMTO_ABORTIFHUNG, 30, &ok) || !ok) continue;
-            if (!ReadProcessMemory(proc, mem, &r, sizeof r, &rd)) continue;
-            OffsetRect(&r, lvRect.left, lvRect.top);
-            if (r.right - r.left >= 20 && r.right - r.left <= 240 && r.bottom - r.top >= 20 && r.bottom - r.top <= 240)
-                iconRects_.push_back(r);
+    if (!lv || !IsWindowVisible(lv)) return true;   // icons hidden: none
+    ComPtr<IShellWindows> windows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&windows)))) return false;
+    VARIANT loc{}, empty{};
+    loc.vt = VT_I4; loc.lVal = CSIDL_DESKTOP;
+    long hwnd = 0;
+    ComPtr<IDispatch> disp;
+    if (windows->FindWindowSW(&loc, &empty, SWC_DESKTOP, &hwnd, SWFO_NEEDDISPATCH, &disp) != S_OK || !disp) return false;
+    ComPtr<IServiceProvider> sp;
+    ComPtr<IShellBrowser> browser;
+    ComPtr<IShellView> view;
+    ComPtr<IFolderView2> fv;
+    if (FAILED(disp.As(&sp)) || FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(&browser))) ||
+        FAILED(browser->QueryActiveShellView(&view)) || FAILED(view.As(&fv)))
+        return false;
+    FOLDERVIEWMODE mode{}; int iconPx = 48;
+    fv->GetViewModeAndIconSize(&mode, &iconPx);
+    POINT spacing{};
+    if (FAILED(fv->GetSpacing(&spacing)) || spacing.x <= 0) spacing = {iconPx + 28, iconPx + 30};
+    // GetSpacing and the icon size are in 96-dpi units on some builds; the positions are in list-view pixels
+    UINT dpi = GetDpiForWindow(lv);
+    float k = dpi ? dpi / 96.0f : 1.0f;
+    int icon = iconPx, cell = spacing.x;
+    if (cell < icon) cell = (int)(cell * k);
+    RECT lvRect{};
+    GetWindowRect(lv, &lvRect);
+    ComPtr<IEnumIDList> items;
+    if (FAILED(fv->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&items))) || !items) return false;
+    PITEMID_CHILD pidl = nullptr;
+    while (out.size() < 128 && items->Next(1, &pidl, nullptr) == S_OK) {
+        POINT pt{};
+        if (SUCCEEDED(fv->GetItemPosition(pidl, &pt))) {
+            RECT r;
+            r.left = lvRect.left + pt.x + std::max(0, (cell - icon) / 2);
+            r.top = lvRect.top + pt.y + (int)(2 * k);
+            r.right = r.left + icon; r.bottom = r.top + icon;
+            if (icon >= 20 && icon <= 256) out.push_back(r);
         }
-        VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+        CoTaskMemFree(pidl);
     }
-    CloseHandle(proc);
+    return true;
+}
+
+void WindowTracker::IconWorker() {
+    HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::unique_lock<std::mutex> l(iconMu_);
+    while (!iconQuit_) {
+        iconCv_.wait_for(l, std::chrono::milliseconds(1500), [this] { return iconQuit_; });
+        if (iconQuit_ || !iconWant_) continue;
+        l.unlock();
+        std::vector<RECT> found;
+        bool ok = QueryDesktopIcons(found);
+        l.lock();
+        if (ok) { iconFound_ = std::move(found); iconSerial_++; }
+    }
+    l.unlock();
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
+// Hands every icon a private stretch of one icon slot (8 slots, each a heightfield as wide as the monitor), keeping
+// the stretch for as long as the icon stays put, so its snow does not jump when another icon appears or goes.
+void WindowTracker::PackIcons() {
+    std::vector<IconPack> keep;
+    for (const auto& q : iconPack_)
+        for (const RECT& r : iconRects_) if (r.left == q.left && r.top == q.top) { keep.push_back(q); break; }
+    iconPack_.swap(keep);
+    for (const RECT& r : iconRects_) {
+        bool have = false;
+        for (const auto& q : iconPack_) if (q.left == r.left && q.top == r.top) { have = true; break; }
+        if (have) continue;
+        POINT c{(r.left + r.right) / 2, r.top};
+        MONITORINFO mi{sizeof mi};
+        GetMonitorInfoW(MonitorFromPoint(c, MONITOR_DEFAULTTONEAREST), &mi);
+        int monW = mi.rcMonitor.right - mi.rcMonitor.left, need = (r.right - r.left) + 24;   // 24 px gap: no smoothing across icons
+        for (int sl = kWindowSlots; sl < kMaxSlots && !have; sl++) {
+            // first free stretch in this slot among icons on the same monitor
+            int at = 8;
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (const auto& q : iconPack_)
+                    if (q.slot == sl && q.mon == mi.rcMonitor.left && at < q.at + q.w && q.at < at + need) { at = q.at + q.w; moved = true; }
+            }
+            if (at + need <= monW) { iconPack_.push_back({r.left, r.top, sl, at, need, (int)mi.rcMonitor.left}); have = true; }
+        }
+    }
+}
+
+void WindowTracker::StopIconWorker() {
+    { std::lock_guard<std::mutex> l(iconMu_); iconQuit_ = true; }
+    iconCv_.notify_all();
+    if (iconThread_.joinable()) iconThread_.join();
 }
 
 void WindowTracker::Update(double dt, bool wantIcons) {
-    static bool once = (HookWindowEvents(), true);
-    (void)once;
+    hookRetry_ -= dt;
+    if (g_hooks.empty() && hookRetry_ <= 0) { HookWindowEvents(); hookRetry_ = 5.0; }   // again after a recreate or a failure
     sinceScan_ += dt;
-    sinceIconScan_ += dt;
     UpdateForeground();
     bool iconRefresh = false;
-    if (wantIcons && sinceIconScan_ >= 1.5) {
-        sinceIconScan_ = 0;
-        ScanDesktopIcons();
-        iconRefresh = true;
-    } else if (!wantIcons && !iconRects_.empty()) {
-        iconRects_.clear();
+    if (wantIcons && !iconThread_.joinable()) iconThread_ = std::thread([this] { IconWorker(); });
+    {
+        std::lock_guard<std::mutex> l(iconMu_);
+        iconWant_ = wantIcons;
+        if (wantIcons && iconSerial_ != iconSeen_) { iconSeen_ = iconSerial_; iconRects_ = iconFound_; PackIcons(); iconRefresh = true; }
+    }
+    if (!wantIcons && !iconRects_.empty()) {
+        iconRects_.clear(); iconPack_.clear();
         iconRefresh = true;
     }
     bool ev = g_windowsChanged.exchange(false);
@@ -138,6 +209,9 @@ void WindowTracker::Update(double dt, bool wantIcons) {
         return TRUE;
     }, (LPARAM)&c);
 
+    // test runs: --no-windows leaves the real windows out (snapshots then depend only on the --background image)
+    static const bool noWindows = TestArg(L"--no-windows", 0) > 0;
+    if (noWindows) wins.clear();
     for (auto& s : slots_) s.seen = false;
     spans_.clear();
     rects_.clear();
@@ -213,8 +287,11 @@ void WindowTracker::Update(double dt, bool wantIcons) {
             HMONITOR m = MonitorFromPoint(mid, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{sizeof mi};
             GetMonitorInfoW(m, &mi);
-            int rowSlot = kWindowSlots + ((std::max(0, y - (int)mi.rcMonitor.top) / 72) & 7);
-            spans_.push_back({x0, x1, y, rowSlot, (int)mi.rcMonitor.left});
+            // each icon owns its own stretch of one of the icon slots (see PackIcons): no two icons share heights
+            const IconPack* pk = nullptr;
+            for (const auto& q : iconPack_) if (q.left == ir.left && q.top == ir.top) { pk = &q; break; }
+            if (!pk) continue;
+            spans_.push_back({x0, x1, y, pk->slot, x0 - pk->at});
         }
     }
 }
@@ -239,7 +316,8 @@ static std::string ExeNameOf(HWND h) {
 
 // Runs every frame (cheap): our own windows raise no events, so a focus change to them must not wait for a scan.
 void WindowTracker::UpdateForeground() {
-    HWND fg = GetForegroundWindow();
+    static const bool noWindows = TestArg(L"--no-windows", 0) > 0;
+    HWND fg = noWindows ? nullptr : GetForegroundWindow();
     foreground = {};   // the shell or one of our own windows has the focus: nothing to keep clear
     foregroundFullscreen = false;
     foregroundMonitor = nullptr;

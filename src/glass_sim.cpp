@@ -199,17 +199,34 @@ void GlassSim::Step(float dt, const GlassParams& p) {
     drops.clear();
     stamps.clear();   // finger stamps are added by the caller after Step
 
-    // ---- impacts (Poisson): many fine droplets, few big drops
+    // ---- impacts (Poisson): many fine droplets, few big drops. Only what is falling hits the pane: with no rain
+    // there are no new drops (the fine-droplet floor fades in over the first few percent of rain)
     float mp = (float)w_ * h_ / 1e6f;
-    float rate = p.amount * (130.0f + 850.0f * std::pow(p.rain, 1.2f)) * mp;
+    const bool dry = p.rain < 0.02f && p.frostMelt < 0.02f;
+    // Wind drives the rain onto the glass (a vertical pane in still air catches little), and a gust throws a sheet of
+    // rain at it: the rate swells and the hits gather in a band that sweeps across the pane with the wind.
+    const float aw = std::min(std::fabs(p.wind), 1.5f), gust = Clamp01(p.gust);
+    float rate = p.amount * (130.0f * Clamp01(p.rain / 0.08f) + 850.0f * std::pow(p.rain, 1.2f)) * mp * (0.8f + 0.4f * aw) * (1 + 1.4f * gust);
     int n = (int)std::floor(rate * dt + rng_.F());
     float rMin = 1.1f * scale_;
-    float rMax = std::max(rMin * 1.2f, 16.0f * scale_ * std::max(p.dropSize, 0.1f));
+    // drizzle is fine droplets, a downpour brings the big drops (raindrop sizes grow with the rain rate)
+    float rMax = std::max(rMin * 1.2f, 16.0f * scale_ * std::max(p.dropSize, 0.1f) * Lerp(0.55f, 1.15f, std::sqrt(Clamp01(p.rain))));
     const float kPow = 1.0f - 1.9f, invK = 1.0f / kPow;
     float r0k = std::pow(rMin, kPow), r1k = std::pow(rMax, kPow);
+    const float band = (float)std::fmod(t_ * 0.11 * (p.wind >= 0 ? 1 : -1) + 10.0, 1.0) * w_;   // the sheet's centre
+    // rain coming in at an angle hits as a short smear along the wind
+    const float sx = p.wind * 0.8f, sl = std::sqrt(sx * sx + 1.0f);
     for (int i = 0; i < n; i++) {
         float r = PowerLaw(r0k, r1k, invK);
-        Impact(rng_.Range(0, (float)w_), rng_.Range(-r, (float)h_), r, p);
+        float x = rng_.Range(0, (float)w_);
+        if (rng_.F() < 0.6f * gust) x = std::fmod(band + (rng_.F() + rng_.F() + rng_.F() - 1.5f) * w_ * 0.16f + w_, (float)w_);
+        size_t before = d_.size();
+        Impact(x, rng_.Range(-r, (float)h_), r, p);
+        if (d_.size() > before && aw > 0.15f) {
+            D& d = d_[before];
+            d.stretch = 1 + 0.45f * std::min(aw, 1.0f) * (r > 3 * scale_ ? 1.0f : 0.5f);
+            d.dirX = sx / sl; d.dirY = 1 / sl;
+        }
     }
 
     // ---- occasional top-edge eave drips during heavy rain
@@ -239,6 +256,30 @@ void GlassSim::Step(float dt, const GlassParams& p) {
         }
     }
 
+    // ---- a dry pane with water set (After the storm): the last of the rain stays as pinned drops. Resting drops
+    // already there are kept first, then a few condense in until the pane holds its share; the rest dries off.
+    const float rcBase0 = std::max(0.5f * scale_, kRCrit * scale_ * std::max(p.dropSize, 0.15f) * std::max(p.stickiness, 0.1f));
+    if (dry && p.amount > 0.01f) {
+        int target = (int)(p.amount * 260.0f * mp), have = 0;
+        for (auto& d : d_) have += d.keep && d.r > 0;
+        for (auto& d : d_) { if (have <= target) break; if (d.keep) { d.keep = false; have--; } }   // less water set: the extra dries off
+        for (auto& d : d_) {
+            if (have >= target) break;
+            if (!d.keep && !d.sliding && d.r > 0.8f * scale_ && d.r < rcBase0 * 0.9f) { d.keep = true; have++; }
+        }
+        if (have < target) {
+            int nk = std::min(target - have, (int)std::floor((target - have) * dt * 0.5f + rng_.F()));
+            float kMax = std::max(rMin * 1.2f, std::min(rMax, rcBase0 * 0.8f)), k1 = std::pow(kMax, kPow);
+            for (int i = 0; i < nk && d_.size() < kMaxDrops; i++) {
+                size_t before = d_.size();
+                Impact(rng_.Range(0, (float)w_), rng_.Range(0, (float)h_), PowerLaw(r0k, k1, invK), p);
+                if (d_.size() > before) { d_[before].keep = true; d_[before].bead = false; }
+            }
+        }
+    } else if (!dry) {
+        for (auto& d : d_) d.keep = false;   // rain again: everything takes part
+    }
+
     const float g = 1.0f;
     const float sqrtDt = std::sqrt(std::max(dt, 1e-6f));
     float rcBase = std::max(0.5f * scale_, kRCrit * scale_ * std::max(p.dropSize, 0.15f) * std::max(p.stickiness, 0.1f));
@@ -257,7 +298,7 @@ void GlassSim::Step(float dt, const GlassParams& p) {
         // wind gusts help unpin drops hanging near the threshold
         float effR = d.r * (1.0f + std::fabs(p.wind) * 0.22f);
         if (!d.sliding) {
-            if (!d.bead && effR >= rc) { d.sliding = true; d.vy = 0; d.rcf = 0.8f + rng_.F() * 0.3f; }
+            if (!d.bead && !d.keep && effR >= rc) { d.sliding = true; d.vy = 0; d.rcf = 0.8f + rng_.F() * 0.3f; }
             d.stretch = Approach(d.stretch, 1.0f, 0.6f, dt);
         }
         if (d.sliding) {
@@ -270,9 +311,11 @@ void GlassSim::Step(float dt, const GlassParams& p) {
             d.vy = std::min(d.vy, 900.0f * scale_ * p.slideSpeed);
             // lateral wander: true frame-rate-independent OU noise (sqrt(dt)), wind, and steering into slick (wet) paths
             d.ou += -d.ou * 1.25f * dt + rng_.Range(-1.0f, 1.0f) * 1.8f * sqrtDt;
+            // A drop only moves sideways while it runs down: the wander, the wind and the pull of slick paths tilt
+            // its path, they do not push it across the pane (a stalled drop stands still)
             float fl = Friction(d.x - d.r, d.y + d.r), frr = Friction(d.x + d.r, d.y + d.r);
-            float steer = (fl - frr) * 36.0f;
-            d.vx = Approach(d.vx, (d.ou * 24.0f + steer + p.wind * 65.0f) * scale_, 3.0f, dt);
+            float slope = std::clamp(d.ou * 0.3f + (fl - frr) * 0.35f + p.wind * 0.55f, -0.9f, 0.9f);
+            d.vx = Approach(d.vx, d.vy * slope, 6.0f, dt);
             if (d.vy < 1 * scale_ && effR < rc * 0.85f) { d.patience -= dt; if (d.patience < 0) { d.sliding = false; d.patience = rng_.Range(1, 4); } }
             d.x += d.vx * dt; d.y += d.vy * dt;
             float speed = std::hypot(d.vx, d.vy);
@@ -280,22 +323,27 @@ void GlassSim::Step(float dt, const GlassParams& p) {
             float targetStretch = 1 + std::min(speed / (220.0f * scale_), 1.3f);
             d.stretch = Approach(d.stretch, targetStretch, targetStretch > d.stretch ? 6.0f : 0.5f, dt);
             float moved = std::hypot(d.x - px, d.y - py);
+            // only some runners clear a visible path (big ones always): most just slide, wetting the glass
+            bool trails = d.r > 12.0f * scale_ || std::fmod(d.seed * 7.31f, 1.0f) < 0.25f;
             if (moved > 0.01f) {
-                stamps.push_back({px, py, d.x, d.y, d.r * 0.90f, 1.0f, 0.0f, d.seed});
+                if (trails) stamps.push_back({px, py, d.x, d.y, d.r * 0.90f, 1.0f, 0.0f, d.seed});
                 MarkWet(px, py, d.x, d.y, d.r);
             }
             // pearling: shed small beads near the centreline behind the tail (threshold stored per drop -> FPS-independent)
             d.beadAcc += moved;
             float beadR = d.r * 0.22f;
             float spacing = beadR * 2.0f * d.nextBead / std::max(p.beads, 0.05f);
-            if (d.beadAcc > spacing && speed > 20 * scale_ && d_.size() < kMaxDrops && p.beads > 0.01f) {
+            if (trails && d.beadAcc > spacing && speed > 20 * scale_ && d_.size() < kMaxDrops && p.beads > 0.01f) {
                 d.beadAcc = 0;
                 d.nextBead = rng_.Range(3.2f, 8.2f);
                 beadR = d.r * rng_.Range(0.16f, 0.28f);
                 float vb = beadR * beadR * beadR;
                 d.r = std::cbrt(std::max(d.r * d.r * d.r - vb, 0.1f));
                 D b{};
-                b.x = d.x + rng_.Range(-0.28f, 0.28f) * d.r; b.y = d.y - d.r * d.stretch * 1.25f;
+                // behind the tail along the drop's own path (wind-blown runners slant), with a little jitter across it
+                float dl = std::max(std::hypot(d.dirX, d.dirY), 1e-3f), ux = d.dirX / dl, uy = d.dirY / dl;
+                float back = d.r * d.stretch * 1.25f, side = rng_.Range(-0.28f, 0.28f) * d.r;
+                b.x = d.x - ux * back - uy * side; b.y = d.y - uy * back + ux * side;
                 b.r = beadR; b.bead = true; b.seed = rng_.F(); b.grow = 1; b.stretch = 1; b.dirY = 1; b.rcf = 3; b.nextBead = 5.0f;
                 d_.push_back(b);
             }
@@ -317,9 +365,9 @@ void GlassSim::Step(float dt, const GlassParams& p) {
                 MarkWet(px, py, d.x, d.y, d.r * 0.7f);
             }
         }
-        // beads & drops evaporate once rain stops OR glass water is turned off
-        if (p.amount < 0.01f) d.r -= dt * (d.bead ? 0.55f : 0.25f) * scale_;
-        else if (p.rain < 0.02f && p.frostMelt < 0.02f) d.r -= dt * (d.bead ? 0.08f : 0.015f) * scale_;
+        // once the rain stops (or the water is turned off) the pane dries within ~6-8 s: the drops shrink
+        // proportionally (big ones as fast as small ones), beads quicker. Kept drops stay while water is set.
+        if (p.amount < 0.01f || (dry && !d.keep)) d.r -= dt * (0.3f * scale_ + d.r * (d.bead ? 0.9f : 0.45f));
     }
 
     // ---- coalescence via a spatial hash (reused member buffers: zero per-frame allocations)
@@ -361,4 +409,25 @@ void GlassSim::Step(float dt, const GlassParams& p) {
 
     drops.reserve(d_.size());
     for (auto& d : d_) drops.push_back({d.x, d.y, d.r, d.sliding ? d.stretch : std::max(d.stretch, 1.0f), d.dirX, d.dirY, d.seed, d.grow});
+}
+
+// The blade runs from (x + tilt) at the top to (x - tilt) at the bottom. Drops it passes over are not lost: they are
+// pushed to the blade's edge, where they merge into a few heavy beads that start to run down.
+void GlassSim::Sweep(float xFrom, float xTo, float tilt) {
+    float gathered = 0;
+    for (size_t i = 0; i < d_.size();) {
+        float bx = d_[i].x + tilt * (2 * d_[i].y / std::max(1, h_) - 1);   // the drop's x along an upright blade
+        if (bx >= xFrom && bx < xTo) { gathered += d_[i].r * d_[i].r; d_[i] = d_.back(); d_.pop_back(); }
+        else i++;
+    }
+    if (gathered <= 0) return;
+    GlassParams none;
+    int n = std::min(4, 1 + (int)(gathered / (60.0f * scale_ * scale_)));
+    for (int k = 0; k < n && d_.size() < kMaxDrops; k++) {
+        float y = rng_.Range(0.1f, 0.95f) * h_;
+        float x = xTo - tilt * (2 * y / std::max(1, h_) - 1) + 4 * scale_;
+        size_t before = d_.size();
+        Impact(x, y, std::min(9.0f * scale_, std::sqrt(gathered / n)), none);
+        if (d_.size() > before) { d_[before].bead = true; d_[before].feedR = 6 * scale_; }
+    }
 }

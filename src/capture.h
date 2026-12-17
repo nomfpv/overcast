@@ -14,6 +14,8 @@ struct DesktopCapture {
     ComPtr<ID3D11ShaderResourceView> srv;
     bool available = false;
     bool hdrSource = false;  // true when duplication delivers FP16 scRGB directly
+    bool mipsDirty = false;  // the mips are made only when the capture itself is sampled (EnsureMips)
+    void EnsureMips();
 
     // Screen sharing: when the overlay is visible to capture, the duplicated desktop contains our own weather.
     // The overlay keeps its last outputs here (premultiplied, with a frame number in pixel 0,0) and Update()
@@ -44,4 +46,6 @@ private:
     D3D11_TEXTURE2D_DESC stagingDesc_{};
     ComPtr<ID3D11Buffer> sdrCb_;
     double retryAt_ = 0;
+    int rotation_ = 0;                        // DXGI_MODE_ROTATION - 1 (0 = none)
+    std::vector<uint8_t> meta_;               // dirty / move rects of the last frame
 };

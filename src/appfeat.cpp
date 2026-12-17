@@ -22,7 +22,7 @@ constexpr double kFocusIn = 20, kFocusOut = 60;   // seconds of fade at each end
 std::vector<std::string> g_recentApps;
 std::string g_activeApp;
 
-const char* kNames[kActionCount] = {"next preset", "previous preset", "clear the glass", "toggle lyrics", "pause the weather", "save snapshot"};
+const char* kNames[kActionCount] = {"next preset", "previous preset", "clear the glass", "toggle lyrics", "pause the weather", "save snapshot", "summon a storm", "squeegee the glass"};
 
 void Unregister(int a) {
     if (g_reg[a]) UnregisterHotKey(g_wnd, kHotkeyBaseId + a);
@@ -171,16 +171,6 @@ void Effective(const Settings& user, Settings& run, const std::string& fgExe, bo
     if (appPaused) *appPaused = false;
     const double now = NowSeconds();
     if (now - g_powerAt > 5) { ReadPower(); g_powerAt = now; }
-    const int mode = user.af.batteryMode;
-    g_saving = g_onBattery && (mode == 1 || (mode == 2 && ((g_percent >= 0 && g_percent <= 20) || g_saver)));
-    if (g_saving) {
-        const int cap = user.af.batteryFps;
-        if (cap > 0 && (run.fpsCap == 0 || run.fpsCap > cap)) run.fpsCap = cap;
-        if (user.af.batteryQuality) {
-            run.dropQuality = 0;
-            run.rain *= 0.6f; run.snow *= 0.6f; run.splashes *= 0.6f;
-        }
-    }
     if (!fgExe.empty() && !user.af.appRules.empty()) {
         for (const auto& rule : user.af.appRules) {
             if (rule.exe.empty() || rule.exe != fgExe) continue;
@@ -208,6 +198,17 @@ void Effective(const Settings& user, Settings& run, const std::string& fgExe, bo
             run.rainVolume = Lerp(run.rainVolume, 1.0f, env);
             if (user.sound) run.volume = Lerp(run.volume, std::max(run.volume, 0.5f), env);
             else { run.sound = true; run.volume = 0.5f * env; run.thunderVolume = 0; run.windVolume *= 0.3f; }
+        }
+    }
+    // the battery saver last, so it also scales a preset picked by a per-app rule or the focus timer's rain
+    const int mode = user.af.batteryMode;
+    g_saving = g_onBattery && (mode == 1 || (mode == 2 && ((g_percent >= 0 && g_percent <= 20) || g_saver)));
+    if (g_saving) {
+        const int cap = user.af.batteryFps;
+        if (cap > 0 && (run.fpsCap == 0 || run.fpsCap > cap)) run.fpsCap = cap;
+        if (user.af.batteryQuality) {
+            run.dropQuality = 0;
+            run.rain *= 0.6f; run.snow *= 0.6f; run.splashes *= 0.6f;
         }
     }
 }

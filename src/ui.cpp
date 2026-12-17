@@ -118,7 +118,9 @@ void PixelSparkle(ImDrawList* dl, ImVec2 c, float u, ImU32 col) {
     dl->AddRectFilled(ImVec2(x, y), ImVec2(x + s, y + s), col);
 }
 
+double g_uiActiveAt = 0;   // last input or window message: the UI draws at full rate for a moment after it
 LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m != WM_TIMER && m != WM_PAINT) g_uiActiveAt = NowSeconds();
     if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return 1;
     switch (m) {
     case WM_SIZE:
@@ -1134,6 +1136,27 @@ void Header(float fps, bool& paused) {
     ImGui::Dummy(ImVec2(w, 0));
 }
 
+// The screens in the order the overlays use them (EnumDisplayMonitors), with what tells them apart: where they sit
+// (left to right), their size, and which is the main one.
+struct MonDesc { RECT r{}; bool primary = false; int order = 0; char text[64] = ""; };
+static std::vector<MonDesc> Monitors() {
+    std::vector<MonDesc> v;
+    if (g_snap) { v.resize(2); v[0].primary = true; v[0].r = {0, 0, 2560, 1440}; v[1].r = {2560, 0, 4480, 1080}; }
+    else EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR m, HDC, LPRECT, LPARAM p) -> BOOL {
+        MONITORINFO mi{}; mi.cbSize = sizeof mi; GetMonitorInfoW(m, &mi);
+        MonDesc d; d.r = mi.rcMonitor; d.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        ((std::vector<MonDesc>*)p)->push_back(d);
+        return TRUE;
+    }, (LPARAM)&v);
+    if (v.size() > 4) v.resize(4);
+    for (auto& d : v) { d.order = 0; for (auto& e : v) d.order += e.r.left < d.r.left || (e.r.left == d.r.left && e.r.top < d.r.top); }
+    for (auto& d : v) {
+        const char* where = v.size() < 2 ? "" : d.order == 0 ? "left, " : d.order == (int)v.size() - 1 ? "right, " : "middle, ";
+        snprintf(d.text, sizeof d.text, "%s%dx%d%s", where, (int)(d.r.right - d.r.left), (int)(d.r.bottom - d.r.top), d.primary ? ", main" : "");
+    }
+    return v;
+}
+
 const char* kPageNames[kPages] = {"Overview", "Weather", "Glass", "Lyrics", "Music & sound", "System"};
 const char* kMusicModes[] = {"off", "subtle", "musical", "full show"};
 
@@ -1198,7 +1221,10 @@ void Sidebar(Settings& s, bool& changed) {
     }
 
     // Bottom of sidebar: interactive live weather mini-card + quick Wipe Glass / Sound buttons!
-    const float cardH = S(118);
+    static std::vector<MonDesc> mons; static double monAt = -10;
+    if (ImGui::GetTime() - monAt > 2.0) { mons = Monitors(); monAt = ImGui::GetTime(); }   // screens come and go: look again now and then
+    const bool multi = mons.size() > 1;
+    const float cardH = S(multi ? 172 : 146);   // picture, name, viewability, the screens, two rows of quick buttons
     const float cy0 = rail1.y - cardH - pad;
     if (cy0 > ImGui::GetCursorScreenPos().y + S(12)) {
         ImVec2 c0(rail0.x + pad, cy0), c1(rail1.x - pad, rail1.y - pad);
@@ -1215,28 +1241,52 @@ void Sidebar(Settings& s, bool& changed) {
         char info[40];
         snprintf(info, sizeof info, "viewability %d%%", (int)std::lround(s.clarity * 100));
         TextAt(dl, g_fMono, ImVec2(c0.x + S(8), m1.y + S(21)), kDim, info);
-        // Two quick 1-click utility buttons: Wipe glass & Mute/Sound
-        float qbY = c1.y - S(26), qbW = (c1.x - c0.x - S(16)) * 0.5f, qbH = S(20);
-        ImVec2 wa0(c0.x + S(6), qbY), wa1(wa0.x + qbW, qbY + qbH);
-        ImGui::SetCursorScreenPos(wa0);
-        if (ImGui::InvisibleButton("##qwipe", ImVec2(qbW, qbH))) g_sky.clearSerial++;
-        bool wh = ImGui::IsItemHovered();
-        Tip("Instantly wipe all drops and fog off the glass.");
-        PixelBox(dl, wa0, wa1, wh ? kPanelHi : IM_COL32(14, 18, 34, 255), wh ? kIconEdge : kLine, 0, 1.0f);
-        ImVec2 wt = Measure(g_fMono, "wipe");
-        TextAt(dl, g_fMono, ImVec2(wa0.x + (qbW - wt.x) * 0.5f, wa0.y + (qbH - wt.y) * 0.5f), wh ? kIce : kDim, "wipe");
-        if (wh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-
-        ImVec2 sa0(wa1.x + S(4), qbY), sa1(sa0.x + qbW, qbY + qbH);
-        ImGui::SetCursorScreenPos(sa0);
-        if (ImGui::InvisibleButton("##qsound", ImVec2(qbW, qbH))) { s.sound = !s.sound; changed = true; }
-        bool sh = ImGui::IsItemHovered();
-        Tip("Toggle weather audio on or off.");
-        PixelBox(dl, sa0, sa1, sh ? kPanelHi : IM_COL32(14, 18, 34, 255), s.sound ? Alpha(kGold, 0.65f) : (sh ? kIconEdge : kLine), 0, 1.0f);
-        const char* sl = s.sound ? "sound" : "muted";
-        ImVec2 st2 = Measure(g_fMono, sl);
-        TextAt(dl, g_fMono, ImVec2(sa0.x + (qbW - st2.x) * 0.5f, sa0.y + (qbH - st2.y) * 0.5f), s.sound ? kGold : kFaint, sl);
-        if (sh) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        // Quick actions, in two rows: what they do is written on them, the hotkey (if one is set) is in the tooltip
+        auto quick = [&](const char* id, ImVec2 a0, float bw, const char* label, bool lit, ImU32 litCol, const char* tip, int action) {
+            const float bh = S(20);
+            ImGui::SetCursorScreenPos(a0);
+            bool hit = ImGui::InvisibleButton(id, ImVec2(bw, bh));
+            const bool hov = ImGui::IsItemHovered();
+            if (hov) {
+                std::string t = tip;
+                if (action >= 0) {
+                    const int code = s.af.hotkey[action];
+                    t += code ? "\nHotkey: " + appfeat::HotkeyText(code) : std::string("\nNo hotkey yet: set one under System > Hotkeys.");
+                }
+                Tip(t.c_str());
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            }
+            PixelBox(dl, a0, ImVec2(a0.x + bw, a0.y + bh), hov ? kPanelHi : IM_COL32(14, 18, 34, 255), lit ? Alpha(litCol, 0.65f) : (hov ? kIconEdge : kLine), 0, 1.0f);
+            ImVec2 ts = Measure(g_fMono, label);
+            TextAt(dl, g_fMono, ImVec2(a0.x + (bw - ts.x) * 0.5f, a0.y + (bh - ts.y) * 0.5f), lit ? litCol : hov ? kIce : kDim, label);
+            return hit;
+        };
+        const float qbW = (c1.x - c0.x - S(16)) * 0.5f, gap = S(4);
+        const float rowB = c1.y - S(26), rowA = rowB - S(24);
+        // which screens show the weather: one chip per screen, numbered left to right
+        if (multi) {
+            const float rowC = rowA - S(26), n = (float)mons.size();
+            const float lw = Measure(g_fMono, "screens").x + S(8);
+            TextAt(dl, g_fMono, ImVec2(c0.x + S(8), rowC + S(3)), kDim, "screens");
+            const float cw = (c1.x - c0.x - S(14) - lw - gap * (n - 1)) / n;
+            int onCount = 0; for (size_t m = 0; m < mons.size(); m++) onCount += s.monEnabled[m];
+            for (size_t k = 0; k < mons.size(); k++) {
+                size_t m = 0; for (size_t j = 0; j < mons.size(); j++) if (mons[j].order == (int)k) m = j;   // chips in left-to-right order
+                char id[16], lbl[8], tip[160];
+                snprintf(id, sizeof id, "##qmon%d", (int)m); snprintf(lbl, sizeof lbl, "%d", (int)k + 1);
+                snprintf(tip, sizeof tip, "Screen %d (%s): weather %s. Click to turn it %s.", (int)k + 1, mons[m].text, s.monEnabled[m] ? "on" : "off", s.monEnabled[m] ? "off" : "on");
+                if (quick(id, ImVec2(c0.x + S(6) + lw + k * (cw + gap), rowC), cw, lbl, s.monEnabled[m], kIce, tip, -1)) {
+                    if (s.monEnabled[m] && onCount <= 1) {}   // the last screen stays on (turn the weather off with Lyrics only)
+                    else { s.monEnabled[m] = !s.monEnabled[m]; changed = true; }
+                }
+            }
+        }
+        const bool stormOn = g_sky.stormUntil > g_sky.time;
+        if (quick("##qwipe", ImVec2(c0.x + S(6), rowA), qbW, "wipe glass", false, kIce, "Wipe all drops, fog and frost off the glass at once.", appfeat::kClearGlass)) g_sky.clearSerial++;
+        if (quick("##qsqueegee", ImVec2(c0.x + S(6) + qbW + gap, rowA), qbW, "squeegee", false, kIce, "A blade sweeps the pane clear from left to right; the water runs off at its edge.", appfeat::kSqueegee)) g_sky.squeegeeSerial++;
+        if (quick("##qstorm", ImVec2(c0.x + S(6), rowB), qbW, stormOn ? "storm on" : "storm now", stormOn, kIce, "A thunderstorm rolls in over whatever is showing for a minute, then eases back out.", appfeat::kSummonStorm))
+            g_sky.stormUntil = stormOn ? g_sky.time : g_sky.time + 60.0;
+        if (quick("##qsound", ImVec2(c0.x + S(6) + qbW + gap, rowB), qbW, s.sound ? "sound on" : "sound off", s.sound, kGold, "Turn the weather sound (rain, wind, thunder) on or off.", -1)) { s.sound = !s.sound; changed = true; }
     }
 }
 
@@ -1499,13 +1549,16 @@ void PageWeather(Settings& s, bool& ch, bool& wt) {
     ch |= Slider("window shadows", &s.windowShadows, 0, 1, U_PCT, "In a flash, every window casts a soft shadow across what is behind it, away from the bolt. 0 = off.");
     ch |= Slider("thunder shakes the glass", &s.thunderShake, 0, 1, U_PCT, "A close strike rattles the pane: resting drops start to run and the sill ripples. Distant strikes do nothing. 0 = off.");
     ImGui::EndDisabled();
-    ch |= Slider("window depth", &s.windowDepth, 0, 1, U_PCT, "Windows act as layers: haze is thicker and lightning weaker on the ones behind, and with the desktop out of focus the front window stays sharper. 0 = flat.");
     Section("HAIL");
     wt |= Slider("amount##hail", &s.hail, 0, 1, U_PCT, "Ice pellets that fall fast, bounce off window tops, the taskbar and the snow, roll a little and melt. Now and then a big one hits the glass and leaves a flash and a crack. 0 = none.");
     Section("HAIL", true);
     ImGui::BeginDisabled(dimOk && s.hail <= 0.01f);
     wt |= Slider("stone size", &s.hailSize, 0, 1, U_PCT, "How big the hailstones are.");
     ImGui::EndDisabled();
+    Section("NORTHERN LIGHTS");
+    wt |= Slider("amount##aurora", &s.aurora, 0, 1, U_PCT, "Curtains of green and violet light folding slowly across the upper sky. Brightest at night; on an HDR screen they glow above white. 0 = none.");
+    Section("AUTUMN LEAVES");
+    wt |= Slider("amount##leaves", &s.leaves, 0, 1, U_PCT, "Red, orange and golden leaves tumble across the screen in the wind, rest on window tops and the taskbar and blow away again. 0 = none.");
     Section("SNOW");
     wt |= Slider("amount##snow", &s.snow, 0, 1, U_PCT, "How much snow falls.");
     ImGui::BeginDisabled(dimOk && s.snow <= 0.01f);
@@ -1529,6 +1582,11 @@ void PageWeather(Settings& s, bool& ch, bool& wt) {
     ImGui::BeginDisabled(dimOk && s.groundFog <= 0.01f);
     wt |= Slider("fog burns off", &s.fogClearing, 0, 1, U_PCT, "How fast the ground fog clears by itself (at 100% in about four minutes). It starts again when you bring the fog back. 0 = it stays.");
     ImGui::EndDisabled();
+    Section("AROUND YOUR WINDOWS");
+    ch |= Slider("window depth", &s.windowDepth, 0, 1, U_PCT, "Windows act as layers: haze is thicker and lightning weaker on the ones behind, and with the desktop out of focus the front window stays sharper. 0 = flat.");
+    ch |= Slider("storm depth", &s.stormDepth, 0, 1, U_PCT, "The front window floats inside the storm: far rain and snow pass behind it, near drops and flakes in front. Keeps its text clear without flattening the weather. 0 = all in front.");
+    ch |= Slider("stirred air", &s.fluidWind, 0, 1, U_PCT, "The air in front of the screen moves like a fluid: sweeping the cursor, a lightning strike or a music drop sets off swirls that carry the rain, snow and leaves. 0 = only the plain wind.");
+    ch |= Slider("ambilight", &s.ambilight, 0, 1, U_PCT, "The window in front glows the colours of its own content onto the desktop around it, like a TV on the wall behind it. 0 = off.");
     Section("TIME OF DAY");
     ch |= Toggle("tint by time of day", &s.dayNight, "Sunrise and sunset glow warm, night is blue and darker, from the clock and your latitude. Nothing is sent anywhere.");
     static const char* kSeasons[] = {"off", "spring", "summer", "autumn", "winter", "auto (from date)"};
@@ -1630,8 +1688,8 @@ void PageLyrics(Settings& s, bool& ch, bool& wt) {
     static const char* ptr[8];
     for (int i = 0; i < count; i++) { snprintf(names[i], sizeof names[i], "screen %d", i + 1); ptr[i] = names[i]; }
     if (count > 1 || g_resetAll) ch |= Choice("screen", &s.ly.monitor, ptr, count, nullptr, "Which screen shows the lyrics.");
-    static const char* areas[] = {"full screen", "centre band", "lower third"};
-    ch |= Choice("area", &s.ly.area, areas, 3, nullptr, "Where on the screen the lyrics may appear.");
+    static const char* areas[] = {"full screen", "centre band", "lower third", "beside the active window"};
+    ch |= Choice("area", &s.ly.area, areas, 4, nullptr, "Where on the screen the lyrics may appear.");
     if (!g_snap && !g_searching && !g_resetAll) {
         std::string st = Narrow(kinetic::Status());
         if (!st.empty()) Note(st.c_str());
@@ -1683,12 +1741,13 @@ void PageLyrics(Settings& s, bool& ch, bool& wt) {
         ch |= Slider("background opacity", &s.ly.bgOpacity, 0, 1, U_PCT);
         ch |= Slider("background dim", &s.ly.dim, 0, 1, U_PCT);
     }
+    ch |= Toggle("fonts that match the song", &s.ly.fontMatch, "Picks the fonts for each song from 70 bundled typefaces: heavy and condensed for loud songs, fine serifs for tender ones, scripts, blackletter, neon or typewriter when the song calls for it. If the cover has lettering, it is read and the closest font is used.");
     ch |= Slider("glow", &s.ly.glow, 0, 1, U_PCT, "A soft light around the sung words.");
     ch |= Slider("HDR punch", &s.ly.hdrBoost, 1.0f, 3.0f, U_X, "How far sung words glow above normal white on HDR screens.");
     ch |= Toggle("accent from album art", &s.ly.autoAccent, "Takes the highlight colour from the cover of the playing song.");
     if (!s.ly.autoAccent || g_resetAll) ch |= ColorRow("accent colour", s.ly.accent, "The highlight colour used when it is not taken from the album art.");
     ch |= Slider("letter motion blur", &s.ly.letterBlur, 0, 1, U_PCT, "Fast letters smear along their own direction of travel, on top of the frame blending.");
-    ch |= Slider("3D letters", &s.ly.depth3d, 0, 1, U_PCT, "Gives the letters depth: lit sides and bevel, lit by lightning. Off is flat.");
+    ch |= Slider("3D letters", &s.ly.depth3d, 0, 1, U_PCT, "More depth for the letters: lit sides and bevel, lit by lightning. Some looks (Neon Night, Brutalist, Hyper, Sunset Pop ...) bring depth of their own; this adds to it.");
     Section("MOTION", true);
     ch |= Slider("chaos", &s.ly.chaos, 0, 1, U_PCT, "How wild and unpredictable the movement gets.");
     ch |= Slider("beat reaction", &s.ly.react, 0, 1, U_PCT, "How much the words jump to the beat.");
@@ -1901,6 +1960,8 @@ void PageSystem(Settings& s, bool& ch, bool& wt) {
         ch |= HotkeyRow(s, appfeat::kToggleLyrics, "toggle lyrics", "Shows or hides the lyrics.");
         ch |= HotkeyRow(s, appfeat::kTogglePause, "pause the weather", "Pauses and resumes the weather.");
         ch |= HotkeyRow(s, appfeat::kSaveClip, "save snapshot", "Saves a PNG screenshot of the desktop with the current weather to Pictures\\overcast.");
+        ch |= HotkeyRow(s, appfeat::kSummonStorm, "summon a storm", "A thunderstorm rolls in over whatever is showing, rages for a minute and eases back out.");
+        ch |= HotkeyRow(s, appfeat::kSqueegee, "squeegee the glass", "A blade sweeps the pane clear from left to right; the water runs off at its edge.");
     }
     Section("SCHEDULE");
     ch |= Toggle("weather by time of day", &s.af.schedule, "Switches to a preset when its time comes, say foggy mornings, rainy evenings and stormy nights. You can still change the weather by hand in between.");
@@ -1914,18 +1975,19 @@ void PageSystem(Settings& s, bool& ch, bool& wt) {
         float fr = s.af.focusRain / 100.0f;
         if (Slider("focus rain", &fr, 0.1f, 1.0f, U_PCT, "How dense the rain gets during a focus session. It also plays the rain sound, and fades out gently over the last minute.")) { s.af.focusRain = (int)std::lround(fr * 100); ch = true; }
     }
-    Section("PER-MONITOR", true);
+    Section("SCREENS");
     {
-        int nMon = g_snap ? 2 : std::clamp(GetSystemMetrics(SM_CMONITORS), 1, 4);
-        if (!g_searching && !g_resetAll && Vis("per monitor", "monitor screen multi display intensity preset")) {
-            for (int m = 0; m < nMon; m++) {
+        auto mons = Monitors();
+        if (!g_searching && !g_resetAll && Vis("screens", "monitor screen multi display which intensity preset only one")) {
+            for (size_t k = 0; k < mons.size(); k++) {
+                int m = 0; for (size_t j = 0; j < mons.size(); j++) if (mons[j].order == (int)k) m = (int)j;   // numbered left to right
                 ImGui::PushID(m + 200);
-                char enLbl[32]; snprintf(enLbl, sizeof enLbl, "screen %d active", m + 1);
-                ch |= Toggle(enLbl, &s.monEnabled[m], "Enable or hide the weather on this screen.");
-                if (s.monEnabled[m]) {
-                    char scLbl[32]; snprintf(scLbl, sizeof scLbl, "screen %d intensity", m + 1);
+                char enLbl[96]; snprintf(enLbl, sizeof enLbl, "screen %d (%s)", (int)k + 1, mons[m].text);
+                ch |= Toggle(enLbl, &s.monEnabled[m], "Show the weather on this screen. The chips under the weather card on the left do the same.");
+                if (s.monEnabled[m] && ((s.uiAdv >> 5) & 1)) {
+                    char scLbl[32]; snprintf(scLbl, sizeof scLbl, "screen %d intensity", (int)k + 1);
                     ch |= Slider(scLbl, &s.monScale[m], 0.0f, 1.5f, U_PCT, "Scale weather density independently on this screen.");
-                    char prLbl[32]; snprintf(prLbl, sizeof prLbl, "screen %d preset", m + 1);
+                    char prLbl[32]; snprintf(prLbl, sizeof prLbl, "screen %d preset", (int)k + 1);
                     ImDrawList* dl = ImGui::GetWindowDrawList();
                     const float w = ImGui::GetContentRegionAvail().x, h = S(kRowH), cw = w - S(kRst);
                     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1986,11 +2048,14 @@ void PageSystem(Settings& s, bool& ch, bool& wt) {
             ImGui::SameLine(0, S(6));
             if (ImGui::Button("Add rule") && newExe[0]) {
                 AppFeatures::AppRule nr;
-                nr.exe = newExe;
-                for (char& c : nr.exe) c = (char)tolower((unsigned char)c);
-                s.af.appRules.push_back(std::move(nr));
+                for (const char* c = newExe; *c; c++)   // '|' separates the fields in the ini; spaces around a name are typos
+                    if (*c != '|') nr.exe += (char)tolower((unsigned char)*c);
+                while (!nr.exe.empty() && nr.exe.back() == ' ') nr.exe.pop_back();
+                while (!nr.exe.empty() && nr.exe.front() == ' ') nr.exe.erase(nr.exe.begin());
+                bool exists = nr.exe.empty();
+                for (const auto& q : s.af.appRules) if (q.exe == nr.exe) exists = true;
+                if (!exists) { s.af.appRules.push_back(std::move(nr)); ch = true; }
                 newExe[0] = 0;
-                ch = true;
             }
             const auto& rec = appfeat::RecentApps();
             if (!rec.empty()) {
@@ -2051,6 +2116,7 @@ void FlyHide() {
 }
 
 LRESULT CALLBACK FlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m != WM_TIMER && m != WM_PAINT) g_uiActiveAt = NowSeconds();
     if (g_flyCtx) {
         ImGuiContext* prev = ImGui::GetCurrentContext();
         ImGui::SetCurrentContext(g_flyCtx);
@@ -2162,6 +2228,7 @@ bool FlyInit() {
     Style();
     ImGui_ImplWin32_Init(g_fly);
     ImGui_ImplDX11_Init(g_gpu.device.Get(), g_gpu.ctx.Get());
+    ImGui_ImplDX11_CreateDeviceObjects();   // the font atlas now, not in the frame the flyout first opens
     ImGui::SetCurrentContext(g_mainCtx);
     return true;
 }
@@ -2586,6 +2653,8 @@ bool Init() {
     ImGui_ImplWin32_Init(g_hwnd);
     g_uiDevice = g_gpu.device.Get();
     ImGui_ImplDX11_Init(g_gpu.device.Get(), g_gpu.ctx.Get());
+    ImGui_ImplDX11_CreateDeviceObjects();   // build the font atlas at start-up instead of stalling the first frame it shows
+    FlyInit();
     return true;
 }
 
@@ -2613,6 +2682,15 @@ bool FlyoutVisible() { return g_flyVisible; }
 namespace { void Frame(Settings& s, bool& changed, float fps, bool& paused); }
 
 void Render(Settings& s, bool& changed, float fps, bool& paused) {
+    // Full rate while the user is working the controls (and a moment after, for the animations to settle);
+    // otherwise 30 Hz is plenty for the live previews, and saves a full UI draw and present every overlay frame.
+    {
+        static double lastDraw = 0;
+        const double now = NowSeconds();
+        const bool active = now - g_uiActiveAt < 0.6 || g_hkArmed >= 0;
+        if ((g_visible || g_flyVisible) && !active && now - lastDraw < 1.0 / 30) return;
+        lastDraw = now;
+    }
     appfeat::CaptureHotkeys(false);                       // a hotkey row that is listening switches it on again below
     if (!g_visible) g_hkArmed = -1;
     if (g_flyVisible && g_flyCtx) {
@@ -2753,7 +2831,7 @@ void Frame(Settings& s, bool& changed, float fps, bool& paused) {
     {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         const ImVec2 p = ImGui::GetCursorScreenPos();
-        const char* t = "Right-click or double-click a setting to reset it     Ctrl + click a slider to type a value     Ctrl + F search";
+        const char* t = "Hover any setting to see what it does     Right-click or double-click resets it     Ctrl + click a slider to type a value     Ctrl + F search";
         TextAt(dl, g_fMono, ImVec2(p.x + S(2), p.y + S(5)), kDim, t);
     }
     ImGui::End();
